@@ -1,0 +1,16 @@
+{
+  "name": "Clover",
+  "short_name": "Clover",
+  "description": "Collaborative Typst editing with Neovim",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1419",
+  "theme_color": "#0f1419",
+  "icons": [
+    {
+      "src": "/clover.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

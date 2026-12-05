@@ -1,0 +1,71 @@
+import { useState } from "react";
+import type { PreviewState } from "../api";
+
+interface PreviewPaneProps {
+  token: string;
+  preview: PreviewState;
+}
+
+export function PreviewPane({ token, preview }: PreviewPaneProps) {
+  const [zoom, setZoom] = useState(100);
+
+  const pages = Array.from({ length: preview.pageCount }, (_, i) => i + 1);
+  const pageWidthPx = Math.round((680 * zoom) / 100);
+
+  return (
+    <div className="preview-pane">
+      <div className="preview-toolbar">
+        <span>
+          {preview.pageCount > 0
+            ? `${preview.pageCount} page${preview.pageCount === 1 ? "" : "s"}`
+            : "Waiting for render…"}
+        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            className="btn btn-sm"
+            onClick={() => setZoom((z) => Math.max(50, z - 15))}
+            title="Zoom out"
+          >
+            −
+          </button>
+          <span style={{ minWidth: 42, textAlign: "center" }}>{zoom}%</span>
+          <button
+            className="btn btn-sm"
+            onClick={() => setZoom((z) => Math.min(200, z + 15))}
+            title="Zoom in"
+          >
+            +
+          </button>
+          <button className="btn btn-sm" onClick={() => setZoom(100)}>
+            Reset
+          </button>
+        </div>
+      </div>
+
+      <div className="preview-scroll">
+        {pages.length === 0 ? (
+          <div className="center-message">
+            <div>{preview.compiling ? "Compiling Typst document…" : "No rendered pages yet."}</div>
+          </div>
+        ) : (
+          pages.map((page) => (
+            <div key={page} className="preview-page" style={{ width: `${pageWidthPx}px`, maxWidth: "100%" }}>
+              <img
+                src={`/api/doc/${encodeURIComponent(token)}/preview/${page}?v=${preview.version}`}
+                alt={`Page ${page}`}
+                draggable={false}
+              />
+            </div>
+          ))
+        )}
+      </div>
+
+      {preview.diagnostics && (
+        <div className="diagnostics-panel">
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>Typst Compiler Diagnostics</div>
+          {preview.diagnostics}
+        </div>
+      )}
+    </div>
+  );
+}
