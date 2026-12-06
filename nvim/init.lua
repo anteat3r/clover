@@ -114,10 +114,10 @@ vim.api.nvim_create_autocmd("LspAttach", {
       vim.lsp.completion.enable(true, client.id, ev.buf, { autotrigger = true })
     end
 
-    -- When tinymist provides async semantic tokens, disable legacy regex syntax
-    -- so long wrapped paragraphs never trigger synchronous Vim regex stalls
+    -- When tinymist provides async semantic tokens, switch from full regex syntax
+    -- to ultra-lightweight `typst_raw` (only `...` and ```...```, which tinymist emits as plain text)
     if client and client:supports_method("textDocument/semanticTokens/full") then
-      vim.bo[ev.buf].syntax = ""
+      vim.bo[ev.buf].syntax = "typst_raw"
     end
 
     vim.keymap.set("n", "K", function()
