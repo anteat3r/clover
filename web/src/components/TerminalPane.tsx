@@ -118,14 +118,66 @@ export const TerminalPane = memo(function TerminalPane({
       }
     };
 
+    let lastEscapeAt = 0;
+
+    // Capture Escape at the window capture phase (earliest possible point) so
+    // browsers / extensions cannot blur xterm's textarea instead of sending ESC to Neovim.
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+
+      const active = document.activeElement;
+      const inTerminal = !!(active && host.contains(active));
+      const inOtherFormControl =
+        !inTerminal &&
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable);
+
+      if (inOtherFormControl) {
+        return;
+      }
+
+      // If focus is in the terminal (or was just blurred to body by a browser/extension Escape handler),
+      // capture it, send ESC to Neovim, and keep focus locked inside Neovim.
+      lastEscapeAt = performance.now();
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      sendInput("\x1b");
+      term.focus();
+      queueMicrotask(() => term.focus());
+      requestAnimationFrame(() => term.focus());
+    };
+
+    const onWindowKeyUp = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      if (performance.now() - lastEscapeAt < 500) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        term.focus();
+      }
+    };
+
+    // If a browser/extension blurs xterm's internal textarea immediately upon Escape, restore focus.
+    const xtermTextarea = term.textarea;
+    const onTextareaBlur = () => {
+      if (performance.now() - lastEscapeAt < 250) {
+        requestAnimationFrame(() => term.focus());
+      }
+    };
+
+    window.addEventListener("keydown", onWindowKeyDown, { capture: true });
+    window.addEventListener("keyup", onWindowKeyUp, { capture: true });
+    xtermTextarea?.addEventListener("blur", onTextareaBlur);
+
     term.attachCustomKeyEventHandler((ev) => {
-      // Guarantee Escape always reaches Neovim to exit insert/visual mode
+      // Escape is already captured & forwarded at the window capture phase above
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
-        if (ev.type === "keydown") {
-          sendInput("\x1b");
-        }
         return false;
       }
 
@@ -234,6 +286,9 @@ export const TerminalPane = memo(function TerminalPane({
     return () => {
       closed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      window.removeEventListener("keydown", onWindowKeyDown, { capture: true });
+      window.removeEventListener("keyup", onWindowKeyUp, { capture: true });
+      xtermTextarea?.removeEventListener("blur", onTextareaBlur);
       host.removeEventListener("paste", onPaste, true);
       resizeObs.disconnect();
       dataDisposable.dispose();
