@@ -318,6 +318,12 @@ async function main() {
   });
 
   app.post("/api/doc/:token/open", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    if (!user.nvim_enabled) {
+      res.status(403).json({ error: "Neovim access is not enabled for this account" });
+      return;
+    }
     const room = await requireEditRoom(req, res);
     if (!room) return;
     try {
@@ -369,8 +375,17 @@ async function main() {
 
     if (url.pathname === "/ws/pty") {
       const token = url.searchParams.get("token") || "";
-      const found = await store.getDocumentByToken(token);
+      const authToken = url.searchParams.get("authToken") || "";
+      const [found, authedUser] = await Promise.all([
+        store.getDocumentByToken(token),
+        store.verifyUserToken(authToken),
+      ]);
       if (!found || found.access !== "edit") {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (!authedUser || !authedUser.nvim_enabled) {
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;

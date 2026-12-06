@@ -3,7 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
-import { wsOrigin } from "../api";
+import { getAuthToken, wsOrigin } from "../api";
 import { EDITOR_THEMES, getThemeById } from "../themes";
 
 interface TerminalPaneProps {
@@ -339,6 +339,7 @@ export const TerminalPane = memo(function TerminalPane({
       setConnState("connecting");
       const params = new URLSearchParams({
         token: editToken,
+        authToken: getAuthToken(),
         clientId,
         name: userName,
         color: userColor,

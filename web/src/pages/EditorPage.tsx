@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Y from "yjs";
 import {
   api,
+  getAuthToken,
   getDisplayName,
   setDisplayName,
   wsOrigin,
@@ -21,6 +22,7 @@ import { FileSidebar } from "../components/FileSidebar";
 import { TerminalPane, writeBrowserClipboard } from "../components/TerminalPane";
 import { SimpleEditorPane } from "../components/SimpleEditorPane";
 import { PreviewPane } from "../components/PreviewPane";
+import { GeminiHelperDrawer } from "../components/GeminiHelperDrawer";
 
 interface EditorPageProps {
   editToken: string;
@@ -73,11 +75,13 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const ydoc = useMemo(() => new Y.Doc(), [editToken]);
 
   const [isMobile, setIsMobile] = useState(() => detectMobile());
-  const [editorMode, setEditorMode] = useState<"nvim" | "simple">(() =>
-    loadEditorMode(detectMobile())
-  );
+  const [canUseNvim, setCanUseNvim] = useState(false);
+  // Start in Simple mode until we verify the signed-in account has nvim_enabled
+  const [editorMode, setEditorMode] = useState<"nvim" | "simple">("simple");
   const [mobileTab, setMobileTab] = useState<"source" | "pdf">("source");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiPendingPrompt, setAiPendingPrompt] = useState<string | null>(null);
 
   const [userName, setUserName] = useState(() => getDisplayName());
   const [committedName, setCommittedName] = useState(() => getDisplayName());
@@ -118,6 +122,31 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   committedNameRef.current = committedName;
   const cursorsByFileRef = useRef<Record<string, PeerInfo[]>>({});
 
+  // Check whether the current signed-in user is authorized for server-side Neovim
+  useEffect(() => {
+    const token = getAuthToken();
+    if (!token) {
+      setCanUseNvim(false);
+      setEditorMode("simple");
+      return;
+    }
+    api
+      .me()
+      .then((res) => {
+        const allowed = Boolean(res.user.nvim_enabled);
+        setCanUseNvim(allowed);
+        if (allowed) {
+          setEditorMode(loadEditorMode(detectMobile()));
+        } else {
+          setEditorMode("simple");
+        }
+      })
+      .catch(() => {
+        setCanUseNvim(false);
+        setEditorMode("simple");
+      });
+  }, []);
+
   // Track responsive mobile breakpoint
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 768px)");
@@ -125,14 +154,14 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
       setIsMobile(e.matches);
       if (e.matches) {
         setSidebarOpen(false);
-        setEditorMode(loadEditorMode(true));
+        setEditorMode(canUseNvim ? loadEditorMode(true) : "simple");
       } else {
         setMobileMenuOpen(false);
       }
     };
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
-  }, []);
+  }, [canUseNvim]);
 
   // Destroy Y.Doc on unmount / token change
   useEffect(() => {
@@ -171,11 +200,36 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
 
   const handleEditorModeChange = useCallback(
     (nextMode: "nvim" | "simple") => {
+      if (nextMode === "nvim" && !canUseNvim) return;
       setEditorMode(nextMode);
       saveEditorMode(isMobile, nextMode);
     },
-    [isMobile]
+    [isMobile, canUseNvim]
   );
+
+  const getActiveFileContent = useCallback(async (): Promise<string> => {
+    const file = activeFileRef.current;
+    if (editorModeRef.current === "simple") {
+      const ytext = ydoc.getMap<Y.Text>("files").get(file);
+      if (ytext) return ytext.toString();
+    }
+    try {
+      const res = await fetch(
+        `/api/doc/${encodeURIComponent(editToken)}/file?path=${encodeURIComponent(file)}`
+      );
+      if (res.ok) return await res.text();
+    } catch {
+      // ignore
+    }
+    return "";
+  }, [editToken, ydoc]);
+
+  const handleAskAiError = useCallback((diag: string) => {
+    setAiPendingPrompt(
+      `Explain this Typst 0.15 compiler error and show the minimal syntax fix:\n\n${diag}`
+    );
+    setAiOpen(true);
+  }, []);
 
   const handleSimpleCursor = useCallback(
     (filePath: string, line: number, col: number) => {
@@ -507,7 +561,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
         </div>
 
         <div className="topbar-right">
-          {/* Editor mode switch (Simple vs Neovim) */}
+          {/* Editor mode switch (Simple vs Neovim — Neovim gated to authorized accounts) */}
           <div className="segmented" role="group" aria-label="Editor mode">
             <button
               type="button"
@@ -520,12 +574,26 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             <button
               type="button"
               className={`segmented-btn ${editorMode === "nvim" ? "active" : ""}`}
+              disabled={!canUseNvim}
               onClick={() => handleEditorModeChange("nvim")}
-              title="Real Neovim + tinymist LSP"
+              title={
+                canUseNvim
+                  ? "Real Neovim + tinymist LSP"
+                  : "Neovim access requires an authorized account (enabled by admin)"
+              }
             >
-              Neovim
+              {canUseNvim ? "Neovim" : "🔒 Neovim"}
             </button>
           </div>
+
+          <button
+            type="button"
+            className={`btn btn-sm ${aiOpen ? "btn-primary" : ""}`}
+            onClick={() => setAiOpen((v) => !v)}
+            title="Gemini Typst syntax & layout helper (Bring Your Own API Key)"
+          >
+            ✦ <span className="hide-mobile">Typst AI</span>
+          </button>
 
           {/* Desktop toolbar items */}
           {!isMobile ? (
@@ -700,7 +768,11 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             </div>
           ) : (
             <div className="mobile-fullscreen-pane">
-              <PreviewPane token={editToken} preview={preview} />
+              <PreviewPane
+                token={editToken}
+                preview={preview}
+                onAskAiError={handleAskAiError}
+              />
             </div>
           )
         ) : (
@@ -720,10 +792,26 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             />
 
             <div style={{ flex: `${100 - splitPct} 1 0`, display: "flex", minWidth: 260, minHeight: 0 }}>
-              <PreviewPane token={editToken} preview={preview} />
+              <PreviewPane
+                token={editToken}
+                preview={preview}
+                onAskAiError={handleAskAiError}
+              />
             </div>
           </>
         )}
+
+        <GeminiHelperDrawer
+          open={aiOpen}
+          activeFile={activeFile}
+          files={files}
+          diagnostics={preview.diagnostics}
+          pendingPrompt={aiPendingPrompt}
+          onClearPendingPrompt={() => setAiPendingPrompt(null)}
+          getActiveFileContent={getActiveFileContent}
+          onSyncClipboardToNvim={syncClipboardToNvim}
+          onClose={() => setAiOpen(false)}
+        />
       </div>
     </div>
   );

@@ -8,15 +8,16 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
-      # Optional: uncomment + set EXPOSE_POCKETBASE=1 to expose PocketBase Admin UI on localhost
-      # - "127.0.0.1:8090:8090"
+      # PocketBase Admin UI (/_/) bound strictly to localhost for safe SSH-tunnel access:
+      # ssh -L 8090:127.0.0.1:8090 user@your-server  ->  http://127.0.0.1:8090/_/
+      - "127.0.0.1:8090:8090"
     environment:
       PORT: "3000"
       DATA_DIR: "/data"
-      # Optional: set explicit PocketBase admin credentials (otherwise auto-generated in /data)
+      EXPOSE_POCKETBASE: "1"
+      # Optional: set explicit PocketBase admin credentials (otherwise auto-generated in /data/.pb_admin_password)
       # PB_ADMIN_EMAIL: "admin@clover.local"
       # PB_ADMIN_PASSWORD: "change-me-strong-password"
-      # EXPOSE_POCKETBASE: "0"
     volumes:
       - clover_data:/data
     init: true

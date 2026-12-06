@@ -2,6 +2,7 @@ export interface CloverUser {
   id: string;
   email: string;
   name: string;
+  nvim_enabled: boolean;
 }
 
 export interface DocumentSummary {

@@ -27,6 +27,24 @@ clover.yourdomain.com {
 
 Serving over HTTPS enables OSC 52 clipboard syncing (`"+y` / `"+p`) and PWA installation.
 
+## PocketBase Admin Dashboard & Authorizing Neovim Users
+
+Neovim PTY access is locked by default (`users.nvim_enabled = false`) so strangers on public edit links only run the browser-side Simple editor.
+
+To authorize trusted accounts for Neovim:
+
+1. Tunnel PocketBase's localhost-only port from your server via SSH:
+   ```bash
+   ssh -L 8090:127.0.0.1:8090 user@your-server
+   ```
+2. Open **`http://127.0.0.1:8090/_/`** in your local browser.
+3. Log in with `PB_ADMIN_EMAIL` (default `admin@clover.local`) and your password (if you didn't set `PB_ADMIN_PASSWORD`, read the auto-generated one with `docker exec clover cat /data/.pb_admin_password`).
+4. Open **Collections → `users`**, select a user, toggle **`nvim_enabled`** on, and click **Save**.
+
+## Gemini Typst Helper (Bring Your Own Key)
+
+Click **✦ Typst AI** in the editor top bar (or **✦ Explain / Fix with Gemini** on any Typst compiler error) and paste your own [Google AI Studio](https://aistudio.google.com/apikey) API key and preferred model ID. The key is stored only in your browser's `localStorage` and requests stream directly to Google's API—Clover's server never sees or stores anyone's key.
+
 ## Neovim Keybindings Inside Clover
 - `<Space>w` — Browser-safe alias for `<C-w>` (window commands)
 - `K` — Tinymist LSP hover documentation

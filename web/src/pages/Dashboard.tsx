@@ -136,6 +136,11 @@ export function Dashboard({ onNavigate }: DashboardProps) {
         <div className="topbar-right">
           {user && (
             <>
+              {user.nvim_enabled && (
+                <span className="peer-pill" style={{ color: "var(--accent)" }}>
+                  Neovim Authorized
+                </span>
+              )}
               <span style={{ fontSize: 13, color: "var(--muted)" }}>{user.name}</span>
               <button className="btn btn-sm" onClick={handleLogout}>
                 Sign out

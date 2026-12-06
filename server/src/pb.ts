@@ -6,6 +6,7 @@ export interface CloverUser {
   id: string;
   email: string;
   name: string;
+  nvim_enabled: boolean;
 }
 
 export interface CloverDocumentRecord {
@@ -108,6 +109,7 @@ export class PocketBaseStore {
         id: auth.record.id,
         email: auth.record.email,
         name: auth.record.name || auth.record.email,
+        nvim_enabled: Boolean(auth.record.nvim_enabled),
       },
     };
   }
@@ -122,6 +124,7 @@ export class PocketBaseStore {
         id: auth.record.id,
         email: auth.record.email,
         name: auth.record.name || auth.record.email,
+        nvim_enabled: Boolean(auth.record.nvim_enabled),
       },
     };
   }
@@ -137,6 +140,7 @@ export class PocketBaseStore {
         id: refreshed.record.id,
         email: refreshed.record.email,
         name: refreshed.record.name || refreshed.record.email,
+        nvim_enabled: Boolean(refreshed.record.nvim_enabled),
       };
     } catch {
       return null;

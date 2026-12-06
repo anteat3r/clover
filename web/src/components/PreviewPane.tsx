@@ -4,6 +4,7 @@ import type { PreviewState } from "../api";
 interface PreviewPaneProps {
   token: string;
   preview: PreviewState;
+  onAskAiError?: (diagnostics: string) => void;
 }
 
 interface PreviewPageItemProps {
@@ -27,7 +28,11 @@ const PreviewPageItem = memo(function PreviewPageItem({
   );
 });
 
-export const PreviewPane = memo(function PreviewPane({ token, preview }: PreviewPaneProps) {
+export const PreviewPane = memo(function PreviewPane({
+  token,
+  preview,
+  onAskAiError,
+}: PreviewPaneProps) {
   const [zoom, setZoom] = useState(100);
 
   const pages = Array.from({ length: preview.pageCount }, (_, i) => i + 1);
@@ -88,7 +93,26 @@ export const PreviewPane = memo(function PreviewPane({ token, preview }: Preview
 
       {preview.diagnostics && (
         <div className="diagnostics-panel">
-          <div style={{ fontWeight: 600, marginBottom: 4 }}>Typst Compiler Diagnostics</div>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              marginBottom: 6,
+            }}
+          >
+            <span style={{ fontWeight: 600 }}>Typst Compiler Diagnostics</span>
+            {onAskAiError && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onAskAiError(preview.diagnostics!)}
+              >
+                ✦ Explain / Fix with Gemini
+              </button>
+            )}
+          </div>
           {preview.diagnostics}
         </div>
       )}
