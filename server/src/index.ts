@@ -413,6 +413,7 @@ async function main() {
             ...process.env,
             TERM: "xterm-256color",
             COLORTERM: "truecolor",
+            NVIM_NOTTYFAST: "1",
             CLOVER_SOCKET: room.socketPath,
             CLOVER_WORKSPACE: room.workspaceDir,
             CLOVER_CLIENT_ID: clientId,
