@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import * as Y from "yjs";
 import type WebSocket from "ws";
@@ -29,6 +30,7 @@ export interface PeerInfo {
 export interface PreviewState {
   version: number;
   pageCount: number;
+  pageHashes: string[];
   diagnostics: string | null;
   compiling: boolean;
 }
@@ -79,6 +81,7 @@ export class DocumentRoom {
   private preview: PreviewState = {
     version: 0,
     pageCount: 0,
+    pageHashes: [],
     diagnostics: null,
     compiling: false,
   };
@@ -367,14 +370,29 @@ export class DocumentRoom {
 
       if (prevFile && prevFile !== relPath) {
         this.broadcastCursorsForFile(prevFile);
+        this.broadcastPeersToUi();
       }
       this.broadcastCursorsForFile(relPath);
-      this.broadcastPeersToUi();
+      return;
+    }
+
+    if (msg.type === "clipboard_set" && typeof msg.text === "string") {
+      // Forward yanked text over side-channel ONLY to the same user's browser UI
+      for (const sub of this.uiSubs) {
+        if (sub.clientId === clientId) {
+          this.sendToUi(sub.ws, { type: "clipboard_copy", text: msg.text });
+        }
+      }
       return;
     }
 
     if (msg.type === "save" && typeof msg.path === "string") {
       await this.flushToDiskAndPocketBase();
+      if (this.compileTimer) {
+        clearTimeout(this.compileTimer);
+        this.compileTimer = null;
+      }
+      void this.compilePreviewNow();
       sendJsonLine(sock, { type: "save_ack", path: msg.path });
       return;
     }
@@ -419,6 +437,22 @@ export class DocumentRoom {
       files: this.listFiles(),
       peers: this.listPeers(),
       preview: this.preview,
+    });
+
+    ws.on("message", (raw) => {
+      if (access !== "edit" || !clientId) return;
+      try {
+        const msg = JSON.parse(raw.toString("utf8"));
+        const nvim = this.nvimClients.get(clientId);
+        if (!nvim) return;
+        if (msg.type === "clipboard_sync" && typeof msg.text === "string") {
+          sendJsonLine(nvim.socket, { type: "clipboard_sync", text: msg.text });
+        } else if (msg.type === "set_theme" && typeof msg.theme === "string") {
+          sendJsonLine(nvim.socket, { type: "set_theme", theme: msg.theme });
+        }
+      } catch {
+        // ignore malformed client messages
+      }
     });
 
     ws.on("close", () => {
@@ -642,7 +676,7 @@ export class DocumentRoom {
     this.compileTimer = setTimeout(() => {
       this.compileTimer = null;
       void this.compilePreviewNow();
-    }, 120);
+    }, 420);
   }
 
   private async syncDirtyTextToDisk(): Promise<void> {
@@ -690,6 +724,14 @@ export class DocumentRoom {
           .filter((f) => f.endsWith(".svg"))
           .sort();
 
+        // Compute content hash per page so browsers only re-fetch & decode pages that actually changed
+        const pageHashes = await Promise.all(
+          generated.map(async (fname) => {
+            const buf = await fsp.readFile(path.join(stageDir, fname));
+            return crypto.createHash("sha1").update(buf).digest("hex").slice(0, 12);
+          })
+        );
+
         const currentDir = path.join(this.previewDir, "current");
         const oldDir = path.join(this.previewDir, `old-${nextVersion}`);
         if (fs.existsSync(currentDir)) {
@@ -701,6 +743,7 @@ export class DocumentRoom {
         this.preview = {
           version: nextVersion,
           pageCount: generated.length,
+          pageHashes,
           diagnostics: null,
           compiling: false,
         };

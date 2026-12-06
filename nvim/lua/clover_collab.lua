@@ -15,6 +15,12 @@ local state = {
   applying_remote = {}, -- bufnr -> boolean
   pending_queue = {},
   hl_cache = {},
+  -- Side-channel clipboard cache (avoids blocking PTY stream with OSC 52)
+  clipboard_lines = { "" },
+  clipboard_regtype = "v",
+  -- Cursor throttle
+  cursor_timer = nil,
+  last_cursor_key = "",
 }
 
 local function normalize_rel_path(bufnr)
@@ -102,7 +108,6 @@ local function render_cursors(rel_path, peers)
       local label = " " .. (peer.name or "Peer") .. " "
 
       if col < #line_text then
-        -- Find end byte of UTF-8 character starting at col
         local byte_val = string.byte(line_text, col + 1)
         local char_len = 1
         if byte_val >= 240 then
@@ -180,7 +185,6 @@ local function apply_remote_edits(rel_path, edits)
   end)
   state.applying_remote[bufnr] = false
   if not ok then
-    -- Fallback to requesting a clean snapshot if indices drifted
     send_msg({ type = "open", path = rel_path })
   end
 end
@@ -209,10 +213,22 @@ local function handle_message(msg)
       vim.notify("Clover: file deleted: " .. msg.path, vim.log.levels.INFO)
       pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
     end
+  elseif msg.type == "clipboard_sync" and type(msg.text) == "string" then
+    state.clipboard_lines = vim.split(msg.text, "\n", { plain = true })
+    state.clipboard_regtype = "v"
+  elseif msg.type == "set_theme" and type(msg.theme) == "string" then
+    local ok_t, themes = pcall(require, "clover_themes")
+    if ok_t then
+      themes.apply(msg.theme)
+      state.hl_cache = {}
+    end
   end
 end
 
-local function send_cursor(bufnr)
+local function send_cursor_now(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
   local rel = state.attached_bufs[bufnr]
   if not rel then
     return
@@ -222,6 +238,11 @@ local function send_cursor(bufnr)
   end
   local pos = vim.api.nvim_win_get_cursor(0)
   local mode = vim.api.nvim_get_mode().mode
+  local key = rel .. ":" .. pos[1] .. ":" .. pos[2] .. ":" .. mode
+  if key == state.last_cursor_key then
+    return
+  end
+  state.last_cursor_key = key
   send_msg({
     type = "cursor",
     path = rel,
@@ -229,6 +250,18 @@ local function send_cursor(bufnr)
     col = pos[2],
     mode = mode,
   })
+end
+
+local function schedule_cursor(bufnr)
+  if not state.cursor_timer then
+    state.cursor_timer = uv.new_timer()
+  end
+  state.cursor_timer:stop()
+  state.cursor_timer:start(60, 0, function()
+    vim.schedule(function()
+      send_cursor_now(bufnr)
+    end)
+  end)
 end
 
 local function attach_buffer(bufnr)
@@ -271,7 +304,7 @@ local function attach_buffer(bufnr)
   send_msg({ type = "open", path = rel })
   vim.schedule(function()
     if vim.api.nvim_buf_is_valid(bufnr) then
-      send_cursor(bufnr)
+      send_cursor_now(bufnr)
     end
   end)
 end
@@ -300,7 +333,6 @@ local function connect_socket(sock_path)
       })
       flush_pending()
 
-      -- Re-attach current buffer if already loaded
       local cur = vim.api.nvim_get_current_buf()
       if state.attached_bufs[cur] then
         send_msg({ type = "open", path = state.attached_bufs[cur] })
@@ -344,6 +376,33 @@ local function connect_socket(sock_path)
   end)
 end
 
+local function setup_clipboard()
+  local function copy_fn(lines, regtype)
+    state.clipboard_lines = lines
+    state.clipboard_regtype = regtype or "v"
+    send_msg({
+      type = "clipboard_set",
+      text = table.concat(lines, "\n"),
+    })
+  end
+
+  local function paste_fn()
+    return { state.clipboard_lines, state.clipboard_regtype }
+  end
+
+  vim.g.clipboard = {
+    name = "CloverClipboard",
+    copy = {
+      ["+"] = copy_fn,
+      ["*"] = copy_fn,
+    },
+    paste = {
+      ["+"] = paste_fn,
+      ["*"] = paste_fn,
+    },
+  }
+end
+
 function M.setup()
   local sock = vim.env.CLOVER_SOCKET
   local ws = vim.env.CLOVER_WORKSPACE
@@ -355,6 +414,8 @@ function M.setup()
   state.client_id = vim.env.CLOVER_CLIENT_ID or tostring(vim.fn.getpid())
   state.user_name = vim.env.CLOVER_USER_NAME or "Guest"
   state.user_color = vim.env.CLOVER_USER_COLOR or "#5eead4"
+
+  setup_clipboard()
 
   local group = vim.api.nvim_create_augroup("CloverCollab", { clear = true })
 
@@ -368,7 +429,7 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "ModeChanged" }, {
     group = group,
     callback = function(ev)
-      send_cursor(ev.buf)
+      schedule_cursor(ev.buf)
     end,
   })
 

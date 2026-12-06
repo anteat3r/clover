@@ -197,7 +197,13 @@ async function main() {
       return;
     }
     res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
-    res.setHeader("Cache-Control", "no-store");
+    const reqHash = typeof req.query.h === "string" ? req.query.h : "";
+    const curHash = room.getPreviewState().pageHashes[pageNum - 1];
+    if (reqHash && reqHash === curHash) {
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    } else {
+      res.setHeader("Cache-Control", "no-store");
+    }
     res.send(svg);
   });
 
@@ -374,6 +380,7 @@ async function main() {
       const clientId = (url.searchParams.get("clientId") || crypto.randomBytes(6).toString("hex")).slice(0, 32);
       const userName = (url.searchParams.get("name") || `Guest-${clientId.slice(0, 4)}`).slice(0, 28);
       const userColor = url.searchParams.get("color") || pickColor(clientId);
+      const themeName = (url.searchParams.get("theme") || "catppuccin-mocha").slice(0, 32);
       const cols = Math.max(20, Math.min(300, parseInt(url.searchParams.get("cols") || "100", 10) || 100));
       const rows = Math.max(10, Math.min(120, parseInt(url.searchParams.get("rows") || "35", 10) || 35));
 
@@ -396,6 +403,7 @@ async function main() {
             CLOVER_CLIENT_ID: clientId,
             CLOVER_USER_NAME: userName,
             CLOVER_USER_COLOR: userColor,
+            CLOVER_THEME: themeName,
           },
         });
 

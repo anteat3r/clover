@@ -43,6 +43,7 @@ export interface PeerInfo {
 export interface PreviewState {
   version: number;
   pageCount: number;
+  pageHashes?: string[];
   diagnostics: string | null;
   compiling: boolean;
 }

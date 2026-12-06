@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { PreviewState } from "../api";
 
 interface PreviewPaneProps {
@@ -6,11 +6,33 @@ interface PreviewPaneProps {
   preview: PreviewState;
 }
 
-export function PreviewPane({ token, preview }: PreviewPaneProps) {
+interface PreviewPageItemProps {
+  token: string;
+  page: number;
+  cacheKey: string;
+  widthPx: number;
+}
+
+const PreviewPageItem = memo(function PreviewPageItem({
+  token,
+  page,
+  cacheKey,
+  widthPx,
+}: PreviewPageItemProps) {
+  const src = `/api/doc/${encodeURIComponent(token)}/preview/${page}?${cacheKey}`;
+  return (
+    <div className="preview-page" style={{ width: `${widthPx}px`, maxWidth: "100%" }}>
+      <img src={src} alt={`Page ${page}`} draggable={false} decoding="async" />
+    </div>
+  );
+});
+
+export const PreviewPane = memo(function PreviewPane({ token, preview }: PreviewPaneProps) {
   const [zoom, setZoom] = useState(100);
 
   const pages = Array.from({ length: preview.pageCount }, (_, i) => i + 1);
   const pageWidthPx = Math.round((680 * zoom) / 100);
+  const hashes = preview.pageHashes || [];
 
   return (
     <div className="preview-pane">
@@ -48,15 +70,19 @@ export function PreviewPane({ token, preview }: PreviewPaneProps) {
             <div>{preview.compiling ? "Compiling Typst document…" : "No rendered pages yet."}</div>
           </div>
         ) : (
-          pages.map((page) => (
-            <div key={page} className="preview-page" style={{ width: `${pageWidthPx}px`, maxWidth: "100%" }}>
-              <img
-                src={`/api/doc/${encodeURIComponent(token)}/preview/${page}?v=${preview.version}`}
-                alt={`Page ${page}`}
-                draggable={false}
+          pages.map((page) => {
+            const hash = hashes[page - 1];
+            const cacheKey = hash ? `h=${encodeURIComponent(hash)}` : `v=${preview.version}`;
+            return (
+              <PreviewPageItem
+                key={page}
+                token={token}
+                page={page}
+                cacheKey={cacheKey}
+                widthPx={pageWidthPx}
               />
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -68,4 +94,4 @@ export function PreviewPane({ token, preview }: PreviewPaneProps) {
       )}
     </div>
   );
-}
+});

@@ -1,109 +1,99 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import { wsOrigin } from "../api";
+import { EDITOR_THEMES, getThemeById } from "../themes";
 
 interface TerminalPaneProps {
   editToken: string;
   clientId: string;
   userName: string;
   userColor: string;
+  themeId: string;
+  fontSize: number;
+  onThemeChange: (id: string) => void;
+  onFontSizeChange: (size: number) => void;
+  onSyncClipboardToNvim: (text: string) => void;
 }
 
-function utf8ToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
-function base64ToUtf8(b64: string): string {
-  const clean = b64.replace(/\s+/g, "");
-  const binary = atob(clean);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new TextDecoder("utf-8").decode(bytes);
-}
-
-function fallbackCopyText(text: string): boolean {
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.left = "-9999px";
-    ta.style.top = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-async function writeBrowserClipboard(text: string, refocus: () => void): Promise<void> {
+export async function writeBrowserClipboard(text: string): Promise<void> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
     try {
       await navigator.clipboard.writeText(text);
+      return;
     } catch {
-      // Clipboard write blocked by browser policy; keep in-tab cache without stealing terminal focus
+      // Blocked by browser policy
     }
-    return;
   }
-  // Plain HTTP fallback where navigator.clipboard is unavailable
-  fallbackCopyText(text);
-  refocus();
 }
 
-async function readBrowserClipboard(fallback: string): Promise<string> {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
-      // Bound readText so a blocked/hanging permission prompt never stalls Neovim
-      const text = await Promise.race<string>([
-        navigator.clipboard.readText(),
-        new Promise<string>((_, reject) => window.setTimeout(() => reject(new Error("timeout")), 600)),
-      ]);
-      return text;
-    }
-  } catch {
-    // Fall back to last synced clipboard text
-  }
-  return fallback;
-}
-
-export function TerminalPane({ editToken, clientId, userName, userColor }: TerminalPaneProps) {
+export const TerminalPane = memo(function TerminalPane({
+  editToken,
+  clientId,
+  userName,
+  userColor,
+  themeId,
+  fontSize,
+  onThemeChange,
+  onFontSizeChange,
+  onSyncClipboardToNvim,
+}: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const syncClipRef = useRef(onSyncClipboardToNvim);
+  syncClipRef.current = onSyncClipboardToNvim;
+
+  const initialThemeRef = useRef(themeId);
+  const initialFontSizeRef = useRef(fontSize);
+
   const [connState, setConnState] = useState<"connecting" | "connected" | "disconnected">("connecting");
+
+  const theme = getThemeById(themeId);
+
+  // Live-update xterm font size & theme without reconnecting Neovim PTY!
+  useEffect(() => {
+    const term = termRef.current;
+    const fit = fitRef.current;
+    const ws = wsRef.current;
+    if (!term) return;
+
+    term.options.fontSize = fontSize;
+    term.options.theme = getThemeById(themeId).xterm;
+
+    if (fit) {
+      try {
+        fit.fit();
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [themeId, fontSize]);
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
 
+    const initTheme = getThemeById(initialThemeRef.current);
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 14,
+      fontSize: initialFontSizeRef.current,
       lineHeight: 1.25,
       fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
-      theme: {
-        background: "#111518",
-        foreground: "#e6edf3",
-        cursor: "#5eead4",
-        selectionBackground: "rgba(94, 234, 212, 0.25)",
-      },
+      theme: initTheme.xterm,
       allowProposedApi: true,
       scrollback: 0,
     });
+    termRef.current = term;
 
     const fit = new FitAddon();
+    fitRef.current = fit;
     term.loadAddon(fit);
     term.open(host);
 
@@ -118,45 +108,18 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
     fit.fit();
     term.focus();
 
-    let ws: WebSocket | null = null;
     let closed = false;
     let reconnectTimer: number | null = null;
-    let cachedClipboard = "";
 
     const sendInput = (data: string) => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "input", data }));
+      const sock = wsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ type: "input", data }));
       }
     };
 
-    // Bidirectional OSC 52 clipboard bridge (Neovim y/p <-> Browser clipboard)
-    const osc52Disposable = term.parser.registerOscHandler(52, (data) => {
-      const semi = data.indexOf(";");
-      if (semi === -1) return true;
-      const selection = data.slice(0, semi) || "c";
-      const payload = data.slice(semi + 1);
-
-      if (payload === "?") {
-        void readBrowserClipboard(cachedClipboard).then((text) => {
-          cachedClipboard = text;
-          const b64 = utf8ToBase64(text);
-          sendInput(`\x1b]52;${selection};${b64}\x1b\\`);
-        });
-      } else {
-        try {
-          const decoded = base64ToUtf8(payload);
-          cachedClipboard = decoded;
-          void writeBrowserClipboard(decoded, () => term.focus());
-        } catch {
-          // ignore malformed base64
-        }
-      }
-      return true;
-    });
-
-    // Guarantee Escape always exits insert mode cleanly (never swallowed by browser)
-    // and let Ctrl+Shift+C / Ctrl+Shift+V work natively with the browser clipboard.
     term.attachCustomKeyEventHandler((ev) => {
+      // Guarantee Escape always reaches Neovim to exit insert/visual mode
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -167,6 +130,7 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
       }
 
       const mod = ev.ctrlKey || ev.metaKey;
+
       // Copy terminal selection with Ctrl+Shift+C (or Cmd+C when text is selected)
       if (
         ev.type === "keydown" &&
@@ -176,8 +140,8 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
         const sel = term.getSelection();
         if (sel) {
           ev.preventDefault();
-          cachedClipboard = sel;
-          void writeBrowserClipboard(sel, () => term.focus());
+          void writeBrowserClipboard(sel);
+          syncClipRef.current(sel);
           return false;
         }
       }
@@ -191,7 +155,7 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
         return false;
       }
 
-      // Prevent browser from hijacking Ctrl+S
+      // Prevent browser save dialog on Ctrl+S
       if (mod && ev.key.toLowerCase() === "s") {
         ev.preventDefault();
       }
@@ -199,11 +163,11 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
       return true;
     });
 
-    // Keep cached clipboard in sync whenever user pastes via Ctrl+Shift+V / Cmd+V / right-click
+    // Whenever user pastes via browser (Ctrl+Shift+V / Cmd+V / right-click), also sync into Neovim's + register
     const onPaste = (ev: ClipboardEvent) => {
       const text = ev.clipboardData?.getData("text/plain");
       if (typeof text === "string") {
-        cachedClipboard = text;
+        syncClipRef.current(text);
       }
     };
     host.addEventListener("paste", onPaste, true);
@@ -214,8 +178,9 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
       } catch {
         return;
       }
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+      const sock = wsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
       }
     };
 
@@ -227,11 +192,12 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
         clientId,
         name: userName,
         color: userColor,
+        theme: initialThemeRef.current,
         cols: String(term.cols || 100),
         rows: String(term.rows || 35),
       });
       const socket = new WebSocket(`${wsOrigin()}/ws/pty?${params.toString()}`);
-      ws = socket;
+      wsRef.current = socket;
 
       socket.onopen = () => {
         setConnState("connected");
@@ -270,29 +236,82 @@ export function TerminalPane({ editToken, clientId, userName, userColor }: Termi
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       host.removeEventListener("paste", onPaste, true);
       resizeObs.disconnect();
-      osc52Disposable.dispose();
       dataDisposable.dispose();
-      if (ws) ws.close();
+      if (wsRef.current) wsRef.current.close();
+      wsRef.current = null;
+      termRef.current = null;
+      fitRef.current = null;
       term.dispose();
     };
   }, [editToken, clientId, userName, userColor]);
 
   return (
     <>
-      <div className="terminal-host" ref={hostRef} />
-      <div className="terminal-footer">
-        <span>
-          Neovim + tinymist · <code>Esc</code> normal · <code>&lt;Space&gt;w</code> window ·{" "}
-          <code>K</code> hover · <code>&lt;Space&gt;f</code> format
+      <div
+        className="terminal-host"
+        ref={hostRef}
+        style={{ background: theme.bg }}
+        onClick={() => termRef.current?.focus()}
+      />
+      <div
+        className="terminal-footer"
+        style={{ background: theme.footerBg, color: theme.footerText }}
+      >
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <code>Esc</code> normal · <code>&lt;Space&gt;w</code> window · <code>K</code> hover ·{" "}
+          <code>&lt;Space&gt;f</code> format
         </span>
-        <span>
-          {connState === "connected"
-            ? "PTY Connected"
-            : connState === "connecting"
-              ? "Connecting…"
-              : "Reconnecting…"}
-        </span>
+
+        <div className="terminal-controls">
+          <select
+            className="theme-select"
+            value={themeId}
+            title="Neovim color theme"
+            onChange={(e) => {
+              onThemeChange(e.target.value);
+              termRef.current?.focus();
+            }}
+          >
+            {EDITOR_THEMES.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+
+          <div className="font-size-controls" title="Editor font size">
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => {
+                onFontSizeChange(Math.max(10, fontSize - 1));
+                termRef.current?.focus();
+              }}
+            >
+              A−
+            </button>
+            <span className="font-size-label">{fontSize}px</span>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => {
+                onFontSizeChange(Math.min(26, fontSize + 1));
+                termRef.current?.focus();
+              }}
+            >
+              A+
+            </button>
+          </div>
+
+          <span style={{ opacity: 0.85 }}>
+            {connState === "connected"
+              ? "PTY"
+              : connState === "connecting"
+                ? "Connecting…"
+                : "Reconnecting…"}
+          </span>
+        </div>
       </div>
     </>
   );
-}
+});

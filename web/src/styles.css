@@ -427,15 +427,67 @@ input {
 }
 
 .terminal-footer {
-  height: 24px;
+  height: 28px;
   padding: 0 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   font-size: 11px;
   color: var(--muted);
   background: #13191f;
   border-top: 1px solid var(--border);
+}
+
+.terminal-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.theme-select {
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+  outline: none;
+}
+
+.theme-select option {
+  background: #151c23;
+  color: #e6edf3;
+}
+
+.font-size-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.font-size-label {
+  min-width: 28px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.mini-btn {
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  border-radius: 4px;
+  padding: 0 5px;
+  height: 19px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 .split-handle {

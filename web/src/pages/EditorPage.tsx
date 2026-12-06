@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   getDisplayName,
@@ -9,8 +9,15 @@ import {
   type PreviewState,
   type PublicDocInfo,
 } from "../api";
+import {
+  getThemeById,
+  loadSavedFontSize,
+  loadSavedTheme,
+  saveFontSize,
+  saveTheme,
+} from "../themes";
 import { FileSidebar } from "../components/FileSidebar";
-import { TerminalPane } from "../components/TerminalPane";
+import { TerminalPane, writeBrowserClipboard } from "../components/TerminalPane";
 import { PreviewPane } from "../components/PreviewPane";
 
 interface EditorPageProps {
@@ -26,12 +33,11 @@ function makeClientId(): string {
 
 export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const clientId = useMemo(() => makeClientId(), []);
-  const userColor = useMemo(
-    () => COLORS[Math.floor(Math.random() * COLORS.length)],
-    []
-  );
+  const userColor = useMemo(() => COLORS[Math.floor(Math.random() * COLORS.length)], []);
   const [userName, setUserName] = useState(() => getDisplayName());
   const [committedName, setCommittedName] = useState(() => getDisplayName());
+  const [themeId, setThemeId] = useState(() => loadSavedTheme());
+  const [fontSize, setFontSize] = useState(() => loadSavedFontSize());
 
   const [doc, setDoc] = useState<PublicDocInfo | null>(null);
   const [files, setFiles] = useState<FileEntry[]>([]);
@@ -39,6 +45,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const [preview, setPreview] = useState<PreviewState>({
     version: 0,
     pageCount: 0,
+    pageHashes: [],
     diagnostics: null,
     compiling: true,
   });
@@ -50,10 +57,38 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const [notFound, setNotFound] = useState<string | null>(null);
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const docWsRef = useRef<WebSocket | null>(null);
 
-  // Connect to /ws/doc for live files, peer presence, and Typst preview updates
+  const sendDocWs = useCallback((payload: unknown) => {
+    const ws = docWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const syncClipboardToNvim = useCallback(
+    (text: string) => {
+      sendDocWs({ type: "clipboard_sync", text });
+    },
+    [sendDocWs]
+  );
+
+  const handleThemeChange = useCallback(
+    (nextTheme: string) => {
+      setThemeId(nextTheme);
+      saveTheme(nextTheme);
+      sendDocWs({ type: "set_theme", theme: nextTheme });
+    },
+    [sendDocWs]
+  );
+
+  const handleFontSizeChange = useCallback((nextSize: number) => {
+    setFontSize(nextSize);
+    saveFontSize(nextSize);
+  }, []);
+
+  // Connect to /ws/doc for live files, peer presence, side-channel clipboard, and Typst preview updates
   useEffect(() => {
-    let ws: WebSocket | null = null;
     let closed = false;
     let reconnectTimer: number | null = null;
 
@@ -79,7 +114,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
       if (closed) return;
       const params = new URLSearchParams({ token: editToken, clientId });
       const socket = new WebSocket(`${wsOrigin()}/ws/doc?${params.toString()}`);
-      ws = socket;
+      docWsRef.current = socket;
 
       socket.onmessage = (ev) => {
         try {
@@ -95,6 +130,8 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             setPeers(msg.peers || []);
           } else if (msg.type === "preview_updated" && msg.preview) {
             setPreview(msg.preview);
+          } else if (msg.type === "clipboard_copy" && typeof msg.text === "string") {
+            void writeBrowserClipboard(msg.text);
           }
         } catch {
           // ignore
@@ -112,9 +149,30 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     return () => {
       closed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      if (ws) ws.close();
+      if (docWsRef.current) docWsRef.current.close();
+      docWsRef.current = null;
     };
   }, [editToken, clientId, onNavigate]);
+
+  // Keep Neovim's clipboard register synced with OS clipboard when returning to the browser tab
+  useEffect(() => {
+    const syncFromOs = () => {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        navigator.clipboard
+          .readText()
+          .then((text) => {
+            if (typeof text === "string") {
+              syncClipboardToNvim(text);
+            }
+          })
+          .catch(() => {
+            // Browser blocked passive clipboard read (e.g. Firefox); Ctrl+Shift+V still syncs directly
+          });
+      }
+    };
+    window.addEventListener("focus", syncFromOs);
+    return () => window.removeEventListener("focus", syncFromOs);
+  }, [syncClipboardToNvim]);
 
   // Resizable split drag
   useEffect(() => {
@@ -148,6 +206,8 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     setCopied(kind);
     setTimeout(() => setCopied(null), 1500);
   };
+
+  const activeTheme = getThemeById(themeId);
 
   if (notFound) {
     return (
@@ -211,7 +271,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
         <div className="topbar-right">
           <div className="peers-row" title="Active collaborators">
             {peers.map((p) => (
-              <span key={p.clientId} className="peer-pill" title={`${p.name} — ${p.file}:${p.line + 1}`}>
+              <span key={p.clientId} className="peer-pill" title={`${p.name} — ${p.file}`}>
                 <span className="peer-dot" style={{ background: p.color }} />
                 {p.name}
               </span>
@@ -229,7 +289,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
               if (clean !== committedName) setCommittedName(clean);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") {
+              if (e.key === "Enter" || e.key === "Escape") {
                 (e.target as HTMLInputElement).blur();
               }
             }}
@@ -263,12 +323,20 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
           />
         )}
 
-        <div className="editor-pane" style={{ width: `${splitPct}%` }}>
+        <div
+          className="editor-pane"
+          style={{ width: `${splitPct}%`, background: activeTheme.bg }}
+        >
           <TerminalPane
             editToken={editToken}
             clientId={clientId}
             userName={committedName}
             userColor={userColor}
+            themeId={themeId}
+            fontSize={fontSize}
+            onThemeChange={handleThemeChange}
+            onFontSizeChange={handleFontSizeChange}
+            onSyncClipboardToNvim={syncClipboardToNvim}
           />
         </div>
 
