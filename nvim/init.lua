@@ -23,6 +23,8 @@ opt.scrolloff = 5
 opt.updatetime = 200
 opt.ttimeout = true
 opt.ttimeoutlen = 10
+opt.synmaxcol = 400
+opt.redrawtime = 500
 opt.clipboard = "unnamedplus"
 opt.completeopt = { "menu", "menuone", "noselect", "popup" }
 opt.pumheight = 12
@@ -110,6 +112,12 @@ vim.api.nvim_create_autocmd("LspAttach", {
     -- Enable native auto-triggered LSP completion as you type
     if vim.lsp.completion and client and client:supports_method("textDocument/completion") then
       vim.lsp.completion.enable(true, client.id, ev.buf, { autotrigger = true })
+    end
+
+    -- When tinymist provides async semantic tokens, disable legacy regex syntax
+    -- so long wrapped paragraphs never trigger synchronous Vim regex stalls
+    if client and client:supports_method("textDocument/semanticTokens/full") then
+      vim.bo[ev.buf].syntax = ""
     end
 
     vim.keymap.set("n", "K", function()

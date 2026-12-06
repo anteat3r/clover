@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Y from "yjs";
 import {
   api,
   getDisplayName,
@@ -18,6 +19,7 @@ import {
 } from "../themes";
 import { FileSidebar } from "../components/FileSidebar";
 import { TerminalPane, writeBrowserClipboard } from "../components/TerminalPane";
+import { SimpleEditorPane } from "../components/SimpleEditorPane";
 import { PreviewPane } from "../components/PreviewPane";
 
 interface EditorPageProps {
@@ -31,9 +33,52 @@ function makeClientId(): string {
   return Math.random().toString(36).slice(2, 10);
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function detectMobile(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(max-width: 768px)").matches;
+}
+
+function loadEditorMode(mobile: boolean): "nvim" | "simple" {
+  const key = mobile ? "clover_editor_mode_mobile" : "clover_editor_mode_desktop";
+  const saved = localStorage.getItem(key);
+  if (saved === "nvim" || saved === "simple") return saved;
+  return mobile ? "simple" : "nvim";
+}
+
+function saveEditorMode(mobile: boolean, mode: "nvim" | "simple"): void {
+  const key = mobile ? "clover_editor_mode_mobile" : "clover_editor_mode_desktop";
+  localStorage.setItem(key, mode);
+}
+
 export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const clientId = useMemo(() => makeClientId(), []);
   const userColor = useMemo(() => COLORS[Math.floor(Math.random() * COLORS.length)], []);
+  const ydoc = useMemo(() => new Y.Doc(), [editToken]);
+
+  const [isMobile, setIsMobile] = useState(() => detectMobile());
+  const [editorMode, setEditorMode] = useState<"nvim" | "simple">(() =>
+    loadEditorMode(detectMobile())
+  );
+  const [mobileTab, setMobileTab] = useState<"source" | "pdf">("source");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
   const [userName, setUserName] = useState(() => getDisplayName());
   const [committedName, setCommittedName] = useState(() => getDisplayName());
   const [themeId, setThemeId] = useState(() => loadSavedTheme());
@@ -42,6 +87,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const [doc, setDoc] = useState<PublicDocInfo | null>(null);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [peersOnActiveFile, setPeersOnActiveFile] = useState<PeerInfo[]>([]);
   const [preview, setPreview] = useState<PreviewState>({
     version: 0,
     pageCount: 0,
@@ -50,7 +96,8 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     compiling: true,
   });
   const [activeFile, setActiveFile] = useState("main.typ");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [yjsReady, setYjsReady] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !detectMobile());
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const saved = parseInt(localStorage.getItem("clover_sidebar_width") || "235", 10);
     return Number.isFinite(saved) ? Math.max(150, Math.min(480, saved)) : 235;
@@ -59,9 +106,40 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const [dragging, setDragging] = useState<null | "sidebar" | "editor">(null);
   const [copied, setCopied] = useState<"edit" | "view" | null>(null);
   const [notFound, setNotFound] = useState<string | null>(null);
+  const [rttMs, setRttMs] = useState<number | null>(null);
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const docWsRef = useRef<WebSocket | null>(null);
+  const editorModeRef = useRef(editorMode);
+  editorModeRef.current = editorMode;
+  const activeFileRef = useRef(activeFile);
+  activeFileRef.current = activeFile;
+  const committedNameRef = useRef(committedName);
+  committedNameRef.current = committedName;
+  const cursorsByFileRef = useRef<Record<string, PeerInfo[]>>({});
+
+  // Track responsive mobile breakpoint
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsMobile(e.matches);
+      if (e.matches) {
+        setSidebarOpen(false);
+        setEditorMode(loadEditorMode(true));
+      } else {
+        setMobileMenuOpen(false);
+      }
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Destroy Y.Doc on unmount / token change
+  useEffect(() => {
+    return () => {
+      ydoc.destroy();
+    };
+  }, [ydoc]);
 
   const sendDocWs = useCallback((payload: unknown) => {
     const ws = docWsRef.current;
@@ -91,7 +169,78 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     saveFontSize(nextSize);
   }, []);
 
-  // Connect to /ws/doc for live files, peer presence, side-channel clipboard, and Typst preview updates
+  const handleEditorModeChange = useCallback(
+    (nextMode: "nvim" | "simple") => {
+      setEditorMode(nextMode);
+      saveEditorMode(isMobile, nextMode);
+    },
+    [isMobile]
+  );
+
+  const handleSimpleCursor = useCallback(
+    (filePath: string, line: number, col: number) => {
+      sendDocWs({
+        type: "simple_cursor",
+        path: filePath,
+        line,
+        col,
+        name: committedNameRef.current,
+      });
+    },
+    [sendDocWs]
+  );
+
+  const handleSimpleSave = useCallback(() => {
+    sendDocWs({ type: "simple_save" });
+  }, [sendDocWs]);
+
+  const handleSelectFile = useCallback(
+    (filePath: string) => {
+      setActiveFile(filePath);
+      setPeersOnActiveFile(cursorsByFileRef.current[filePath] || []);
+      if (isMobile) {
+        setMobileTab("source");
+      }
+    },
+    [isMobile]
+  );
+
+  // Forward local Y.Doc edits from Simple editor to the server
+  useEffect(() => {
+    const onUpdate = (update: Uint8Array, origin: unknown) => {
+      if (origin === "remote") return;
+      if (editorModeRef.current !== "simple") return;
+      sendDocWs({ type: "yjs_update", update: uint8ToBase64(update) });
+    };
+    ydoc.on("update", onUpdate);
+    return () => {
+      ydoc.off("update", onUpdate);
+    };
+  }, [ydoc, sendDocWs]);
+
+  // Subscribe/unsubscribe Yjs sync when toggling between Simple & Neovim modes
+  useEffect(() => {
+    const ws = docWsRef.current;
+    if (editorMode === "simple") {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "yjs_subscribe",
+            name: committedName,
+            color: userColor,
+            file: activeFileRef.current,
+          })
+        );
+      }
+    } else {
+      setYjsReady(false);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "yjs_unsubscribe" }));
+      }
+    }
+  }, [editorMode, committedName, userColor]);
+
+  // Connect to /ws/doc for live files, peer presence, Yjs sync, side-channel clipboard, and Typst preview
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | null = null;
@@ -120,10 +269,26 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
       const socket = new WebSocket(`${wsOrigin()}/ws/doc?${params.toString()}`);
       docWsRef.current = socket;
 
+      socket.onopen = () => {
+        socket.send(JSON.stringify({ type: "ping", t: performance.now() }));
+        if (editorModeRef.current === "simple") {
+          socket.send(
+            JSON.stringify({
+              type: "yjs_subscribe",
+              name: committedNameRef.current,
+              color: userColor,
+              file: activeFileRef.current,
+            })
+          );
+        }
+      };
+
       socket.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === "init") {
+          if (msg.type === "pong" && typeof msg.t === "number") {
+            setRttMs(Math.max(1, Math.round(performance.now() - msg.t)));
+          } else if (msg.type === "init") {
             setDoc(msg.document);
             setFiles(msg.files || []);
             setPeers(msg.peers || []);
@@ -136,6 +301,16 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             setPreview(msg.preview);
           } else if (msg.type === "clipboard_copy" && typeof msg.text === "string") {
             void writeBrowserClipboard(msg.text);
+          } else if (msg.type === "yjs_init" && typeof msg.state === "string") {
+            Y.applyUpdate(ydoc, base64ToUint8(msg.state), "remote");
+            setYjsReady(true);
+          } else if (msg.type === "yjs_update" && typeof msg.update === "string") {
+            Y.applyUpdate(ydoc, base64ToUint8(msg.update), "remote");
+          } else if (msg.type === "cursors" && typeof msg.path === "string") {
+            cursorsByFileRef.current[msg.path] = msg.peers || [];
+            if (msg.path === activeFileRef.current) {
+              setPeersOnActiveFile(msg.peers || []);
+            }
           }
         } catch {
           // ignore
@@ -150,17 +325,26 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
 
     connect();
 
+    const pingInterval = window.setInterval(() => {
+      const ws = docWsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", t: performance.now() }));
+      }
+    }, 4000);
+
     return () => {
       closed = true;
+      window.clearInterval(pingInterval);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (docWsRef.current) docWsRef.current.close();
       docWsRef.current = null;
     };
-  }, [editToken, clientId, onNavigate]);
+  }, [editToken, clientId, onNavigate, ydoc, userColor]);
 
   // Keep Neovim's clipboard register synced with OS clipboard when returning to the browser tab
   useEffect(() => {
     const syncFromOs = () => {
+      if (editorModeRef.current !== "nvim") return;
       if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
         navigator.clipboard
           .readText()
@@ -170,7 +354,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             }
           })
           .catch(() => {
-            // Browser blocked passive clipboard read (e.g. Firefox); Ctrl+Shift+V still syncs directly
+            // Browser blocked passive clipboard read
           });
       }
     };
@@ -178,7 +362,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     return () => window.removeEventListener("focus", syncFromOs);
   }, [syncClipboardToNvim]);
 
-  // Resizable split drag (sidebar <-> Neovim and Neovim <-> preview)
+  // Resizable split drag (desktop: sidebar <-> editor and editor <-> preview)
   useEffect(() => {
     if (!dragging) return;
     const prevCursor = document.body.style.cursor;
@@ -255,6 +439,37 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     );
   }
 
+  const editorElement =
+    editorMode === "simple" ? (
+      <SimpleEditorPane
+        ydoc={ydoc}
+        yjsReady={yjsReady}
+        activeFile={activeFile}
+        clientId={clientId}
+        peersOnFile={peersOnActiveFile}
+        themeId={themeId}
+        fontSize={fontSize}
+        rttMs={rttMs}
+        onThemeChange={handleThemeChange}
+        onFontSizeChange={handleFontSizeChange}
+        onCursorChange={handleSimpleCursor}
+        onSave={handleSimpleSave}
+      />
+    ) : (
+      <TerminalPane
+        editToken={editToken}
+        clientId={clientId}
+        userName={committedName}
+        userColor={userColor}
+        themeId={themeId}
+        fontSize={fontSize}
+        rttMs={rttMs}
+        onThemeChange={handleThemeChange}
+        onFontSizeChange={handleFontSizeChange}
+        onSyncClipboardToNvim={syncClipboardToNvim}
+      />
+    );
+
   return (
     <div className="studio-shell">
       <header className="topbar">
@@ -268,115 +483,247 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             }}
           >
             <img src="/clover.svg" alt="" />
-            Clover
+            <span className="brand-text">Clover</span>
           </a>
           <button
             className="btn btn-sm btn-ghost"
             onClick={() => setSidebarOpen((v) => !v)}
             title="Toggle file tree"
           >
-            {sidebarOpen ? "◧" : "◨"} Files
+            {sidebarOpen ? "◧" : "◨"}
+            <span className="hide-mobile"> Files</span>
           </button>
           <span className="doc-title-bar">{doc?.title || "Loading…"}</span>
-          <span className="status-badge">
+          <span className="status-badge" title={preview.diagnostics ? "Compiler error" : "Synced"}>
             <span
               className={`status-dot ${
                 preview.diagnostics ? "error" : preview.compiling ? "compiling" : ""
               }`}
             />
-            {preview.diagnostics ? "Error" : preview.compiling ? "Compiling…" : "Synced"}
+            <span className="hide-mobile">
+              {preview.diagnostics ? "Error" : preview.compiling ? "Compiling…" : "Synced"}
+            </span>
           </span>
         </div>
 
         <div className="topbar-right">
-          <div className="peers-row" title="Active collaborators">
-            {peers.map((p) => (
-              <span key={p.clientId} className="peer-pill" title={`${p.name} — ${p.file}`}>
-                <span className="peer-dot" style={{ background: p.color }} />
-                {p.name}
-              </span>
-            ))}
+          {/* Editor mode switch (Simple vs Neovim) */}
+          <div className="segmented" role="group" aria-label="Editor mode">
+            <button
+              type="button"
+              className={`segmented-btn ${editorMode === "simple" ? "active" : ""}`}
+              onClick={() => handleEditorModeChange("simple")}
+              title="Simple standard text editor"
+            >
+              Simple
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${editorMode === "nvim" ? "active" : ""}`}
+              onClick={() => handleEditorModeChange("nvim")}
+              title="Real Neovim + tinymist LSP"
+            >
+              Neovim
+            </button>
           </div>
 
-          <input
-            className="name-input-inline"
-            value={userName}
-            title="Your collaborator display name (press Enter to apply)"
-            onChange={(e) => setUserName(e.target.value)}
-            onBlur={() => {
-              const clean = userName.trim() || "Guest";
-              setDisplayName(clean);
-              if (clean !== committedName) setCommittedName(clean);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === "Escape") {
-                (e.target as HTMLInputElement).blur();
-              }
-            }}
-          />
+          {/* Desktop toolbar items */}
+          {!isMobile ? (
+            <>
+              <div className="peers-row" title="Active collaborators">
+                {peers.map((p) => (
+                  <span key={p.clientId} className="peer-pill" title={`${p.name} — ${p.file}`}>
+                    <span className="peer-dot" style={{ background: p.color }} />
+                    {p.name}
+                  </span>
+                ))}
+              </div>
 
-          <button className="btn btn-sm" onClick={() => void copyShareLink("edit")}>
-            {copied === "edit" ? "Copied!" : "Edit Link"}
-          </button>
-          <button className="btn btn-sm" onClick={() => void copyShareLink("view")}>
-            {copied === "view" ? "Copied!" : "View Link"}
-          </button>
-          <a
-            className="btn btn-sm btn-primary"
-            href={`/api/doc/${encodeURIComponent(editToken)}/pdf`}
-            download
-          >
-            ↓ PDF
-          </a>
+              <input
+                className="name-input-inline"
+                value={userName}
+                title="Your collaborator display name (press Enter to apply)"
+                onChange={(e) => setUserName(e.target.value)}
+                onBlur={() => {
+                  const clean = userName.trim() || "Guest";
+                  setDisplayName(clean);
+                  if (clean !== committedName) setCommittedName(clean);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === "Escape") {
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+              />
+
+              <button className="btn btn-sm" onClick={() => void copyShareLink("edit")}>
+                {copied === "edit" ? "Copied!" : "Edit Link"}
+              </button>
+              <button className="btn btn-sm" onClick={() => void copyShareLink("view")}>
+                {copied === "view" ? "Copied!" : "View Link"}
+              </button>
+              <a
+                className="btn btn-sm btn-primary"
+                href={`/api/doc/${encodeURIComponent(editToken)}/pdf`}
+                download
+              >
+                ↓ PDF
+              </a>
+            </>
+          ) : (
+            <button
+              className="btn btn-sm"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              aria-label="Share and options"
+            >
+              ⋯
+            </button>
+          )}
         </div>
       </header>
 
+      {/* Mobile full-screen Source / PDF switch bar */}
+      {isMobile && (
+        <div className="mobile-switch-bar">
+          <div className="segmented segmented-full" role="tablist" aria-label="View switch">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileTab === "source"}
+              className={`segmented-btn ${mobileTab === "source" ? "active" : ""}`}
+              onClick={() => setMobileTab("source")}
+            >
+              Source ({activeFile})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileTab === "pdf"}
+              className={`segmented-btn ${mobileTab === "pdf" ? "active" : ""}`}
+              onClick={() => setMobileTab("pdf")}
+            >
+              PDF {preview.pageCount > 0 ? `(${preview.pageCount}p)` : ""}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile overflow popover for share links, PDF download, and display name */}
+      {isMobile && mobileMenuOpen && (
+        <div className="mobile-menu-popover">
+          <div className="mobile-menu-row">
+            <label style={{ fontSize: 12, color: "var(--muted)" }}>Your Name</label>
+            <input
+              className="input"
+              value={userName}
+              onChange={(e) => setUserName(e.target.value)}
+              onBlur={() => {
+                const clean = userName.trim() || "Guest";
+                setDisplayName(clean);
+                if (clean !== committedName) setCommittedName(clean);
+              }}
+            />
+          </div>
+
+          {peers.length > 0 && (
+            <div className="peers-row" style={{ flexWrap: "wrap" }}>
+              {peers.map((p) => (
+                <span key={p.clientId} className="peer-pill">
+                  <span className="peer-dot" style={{ background: p.color }} />
+                  {p.name}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="mobile-menu-actions">
+            <button className="btn btn-sm" onClick={() => void copyShareLink("edit")}>
+              {copied === "edit" ? "Copied!" : "Copy Edit Link"}
+            </button>
+            <button className="btn btn-sm" onClick={() => void copyShareLink("view")}>
+              {copied === "view" ? "Copied!" : "Copy View Link"}
+            </button>
+            <a
+              className="btn btn-sm btn-primary"
+              href={`/api/doc/${encodeURIComponent(editToken)}/pdf`}
+              download
+            >
+              ↓ PDF
+            </a>
+          </div>
+        </div>
+      )}
+
       <div className="studio-body" ref={bodyRef}>
-        {sidebarOpen && (
+        {/* File sidebar: desktop docked split OR mobile slide-over drawer */}
+        {sidebarOpen &&
+          (isMobile ? (
+            <>
+              <div className="drawer-backdrop" onClick={() => setSidebarOpen(false)} />
+              <FileSidebar
+                editToken={editToken}
+                clientId={clientId}
+                editorMode={editorMode}
+                entrypoint={doc?.entrypoint || "main.typ"}
+                files={files}
+                activeFile={activeFile}
+                isDrawer
+                onCloseDrawer={() => setSidebarOpen(false)}
+                onSelectFile={handleSelectFile}
+              />
+            </>
+          ) : (
+            <>
+              <FileSidebar
+                editToken={editToken}
+                clientId={clientId}
+                editorMode={editorMode}
+                entrypoint={doc?.entrypoint || "main.typ"}
+                files={files}
+                activeFile={activeFile}
+                width={sidebarWidth}
+                onSelectFile={handleSelectFile}
+              />
+              <div
+                className={`split-handle ${dragging === "sidebar" ? "dragging" : ""}`}
+                onMouseDown={() => setDragging("sidebar")}
+                title="Drag to resize file tree"
+              />
+            </>
+          ))}
+
+        {isMobile ? (
+          /* Mobile: selected tab (Source or PDF) fills the entire screen */
+          mobileTab === "source" ? (
+            <div className="editor-pane mobile-fullscreen-pane" style={{ background: activeTheme.bg }}>
+              {editorElement}
+            </div>
+          ) : (
+            <div className="mobile-fullscreen-pane">
+              <PreviewPane token={editToken} preview={preview} />
+            </div>
+          )
+        ) : (
+          /* Desktop: side-by-side resizable split */
           <>
-            <FileSidebar
-              editToken={editToken}
-              clientId={clientId}
-              entrypoint={doc?.entrypoint || "main.typ"}
-              files={files}
-              activeFile={activeFile}
-              width={sidebarWidth}
-              onSelectFile={setActiveFile}
-            />
             <div
-              className={`split-handle ${dragging === "sidebar" ? "dragging" : ""}`}
-              onMouseDown={() => setDragging("sidebar")}
-              title="Drag to resize file tree"
+              className="editor-pane"
+              style={{ flex: `${splitPct} 1 0`, background: activeTheme.bg }}
+            >
+              {editorElement}
+            </div>
+
+            <div
+              className={`split-handle ${dragging === "editor" ? "dragging" : ""}`}
+              onMouseDown={() => setDragging("editor")}
+              title="Drag to resize editor and preview"
             />
+
+            <div style={{ flex: `${100 - splitPct} 1 0`, display: "flex", minWidth: 260, minHeight: 0 }}>
+              <PreviewPane token={editToken} preview={preview} />
+            </div>
           </>
         )}
-
-        <div
-          className="editor-pane"
-          style={{ flex: `${splitPct} 1 0`, background: activeTheme.bg }}
-        >
-          <TerminalPane
-            editToken={editToken}
-            clientId={clientId}
-            userName={committedName}
-            userColor={userColor}
-            themeId={themeId}
-            fontSize={fontSize}
-            onThemeChange={handleThemeChange}
-            onFontSizeChange={handleFontSizeChange}
-            onSyncClipboardToNvim={syncClipboardToNvim}
-          />
-        </div>
-
-        <div
-          className={`split-handle ${dragging === "editor" ? "dragging" : ""}`}
-          onMouseDown={() => setDragging("editor")}
-          title="Drag to resize editor and preview"
-        />
-
-        <div style={{ flex: `${100 - splitPct} 1 0`, display: "flex", minWidth: 260, minHeight: 0 }}>
-          <PreviewPane token={editToken} preview={preview} />
-        </div>
       </div>
     </div>
   );

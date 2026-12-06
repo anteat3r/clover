@@ -4,10 +4,13 @@ import { api, type FileEntry } from "../api";
 interface FileSidebarProps {
   editToken: string;
   clientId: string;
+  editorMode: "nvim" | "simple";
   entrypoint: string;
   files: FileEntry[];
   activeFile: string;
   width?: number;
+  isDrawer?: boolean;
+  onCloseDrawer?: () => void;
   onSelectFile: (path: string) => void;
 }
 
@@ -16,10 +19,13 @@ const IMAGE_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
 export function FileSidebar({
   editToken,
   clientId,
+  editorMode,
   entrypoint,
   files,
   activeFile,
   width = 235,
+  isDrawer = false,
+  onCloseDrawer,
   onSelectFile,
 }: FileSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -38,8 +44,11 @@ export function FileSidebar({
       await api.createTextFile(editToken, clean, "");
       setNewPath("");
       setCreating(false);
-      await api.openFileInNvim(editToken, clientId, clean);
+      if (editorMode === "nvim") {
+        await api.openFileInNvim(editToken, clientId, clean);
+      }
       onSelectFile(clean);
+      onCloseDrawer?.();
     } catch (err: any) {
       setError(err.message);
     }
@@ -70,10 +79,13 @@ export function FileSidebar({
     }
     setSelectedAsset(null);
     onSelectFile(entry.path);
-    try {
-      await api.openFileInNvim(editToken, clientId, entry.path);
-    } catch {
-      // ignore if PTY is still connecting
+    onCloseDrawer?.();
+    if (editorMode === "nvim") {
+      try {
+        await api.openFileInNvim(editToken, clientId, entry.path);
+      } catch {
+        // ignore if PTY is still connecting
+      }
     }
   };
 
@@ -107,8 +119,8 @@ export function FileSidebar({
 
   return (
     <aside
-      className={`sidebar ${dragOver ? "drag-over" : ""}`}
-      style={{ width: `${width}px` }}
+      className={`sidebar ${dragOver ? "drag-over" : ""} ${isDrawer ? "sidebar-drawer" : ""}`}
+      style={isDrawer ? undefined : { width: `${width}px` }}
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
@@ -133,6 +145,11 @@ export function FileSidebar({
           >
             ↑ Upload
           </button>
+          {isDrawer && onCloseDrawer && (
+            <button className="btn btn-sm btn-ghost" onClick={onCloseDrawer} title="Close">
+              ✕
+            </button>
+          )}
         </div>
       </div>
 

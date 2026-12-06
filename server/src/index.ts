@@ -413,7 +413,14 @@ async function main() {
           }
         });
 
+        const keepalive = setInterval(() => {
+          if (ws.readyState === 1) {
+            ws.ping();
+          }
+        }, 15_000);
+
         ptyProc.onExit(() => {
+          clearInterval(keepalive);
           if (ws.readyState === 1) {
             ws.close(1000, "Neovim exited");
           }
@@ -437,6 +444,7 @@ async function main() {
         });
 
         ws.on("close", () => {
+          clearInterval(keepalive);
           try {
             ptyProc.kill();
           } catch {

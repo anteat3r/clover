@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
+import os from "node:os";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import * as Y from "yjs";
@@ -51,6 +52,7 @@ interface UiSubscriber {
   ws: WebSocket;
   access: "edit" | "view";
   clientId?: string;
+  yjsSubscribed?: boolean;
 }
 
 function sendJsonLine(sock: net.Socket, payload: unknown): void {
@@ -76,6 +78,7 @@ export class DocumentRoom {
 
   private unixServer: net.Server | null = null;
   private nvimClients = new Map<string, NvimClient>();
+  private simplePeers = new Map<string, PeerInfo>();
   private uiSubs = new Set<UiSubscriber>();
 
   private preview: PreviewState = {
@@ -103,6 +106,17 @@ export class DocumentRoom {
     this.previewDir = path.join(config.dataDir, "previews", this.docId);
     this.socketPath = path.join(config.socketDir, `r-${this.docId}.sock`);
     this.yfiles = this.ydoc.getMap<Y.Text>("files");
+    this.ydoc.on("update", (update: Uint8Array, origin: unknown) => {
+      if (origin === "init") return;
+      const originId = typeof origin === "string" ? origin : null;
+      const b64 = Buffer.from(update).toString("base64");
+      const payload = JSON.stringify({ type: "yjs_update", update: b64 });
+      for (const sub of this.uiSubs) {
+        if (sub.yjsSubscribed && sub.clientId !== originId && sub.ws.readyState === 1) {
+          sub.ws.send(payload);
+        }
+      }
+    });
     this.readyPromise = this.init();
   }
 
@@ -187,7 +201,7 @@ export class DocumentRoom {
       const after = ytext.toString();
       this.lastText.set(relPath, after);
 
-      if (transaction.origin === "init") {
+      if (transaction.origin === "init" || transaction.origin === "server-fs") {
         return;
       }
 
@@ -399,10 +413,10 @@ export class DocumentRoom {
   }
 
   private broadcastCursorsForFile(relPath: string): void {
-    const peersOnFile: PeerInfo[] = [];
+    const byId = new Map<string, PeerInfo>();
     for (const c of this.nvimClients.values()) {
       if (c.file === relPath) {
-        peersOnFile.push({
+        byId.set(c.clientId, {
           clientId: c.clientId,
           name: c.name,
           color: c.color,
@@ -413,6 +427,13 @@ export class DocumentRoom {
         });
       }
     }
+    for (const p of this.simplePeers.values()) {
+      if (p.file === relPath && !byId.has(p.clientId)) {
+        byId.set(p.clientId, p);
+      }
+    }
+    const peersOnFile = Array.from(byId.values());
+
     for (const c of this.nvimClients.values()) {
       if (c.openFiles.has(relPath)) {
         sendJsonLine(c.socket, {
@@ -420,6 +441,17 @@ export class DocumentRoom {
           path: relPath,
           peers: peersOnFile,
         });
+      }
+    }
+
+    const uiPayload = JSON.stringify({
+      type: "cursors",
+      path: relPath,
+      peers: peersOnFile,
+    });
+    for (const sub of this.uiSubs) {
+      if (sub.yjsSubscribed && sub.ws.readyState === 1) {
+        sub.ws.send(uiPayload);
       }
     }
   }
@@ -440,9 +472,85 @@ export class DocumentRoom {
     });
 
     ws.on("message", (raw) => {
-      if (access !== "edit" || !clientId) return;
       try {
         const msg = JSON.parse(raw.toString("utf8"));
+        if (msg.type === "ping") {
+          this.sendToUi(ws, { type: "pong", t: msg.t });
+          return;
+        }
+        if (access !== "edit" || !clientId) return;
+
+        // Simple browser editor Yjs CRDT sync & presence
+        if (msg.type === "yjs_subscribe") {
+          sub.yjsSubscribed = true;
+          const file = typeof msg.file === "string" ? sanitizeRelPath(msg.file) : this.docRecord.entrypoint || "main.typ";
+          this.simplePeers.set(clientId, {
+            clientId,
+            name: String(msg.name || "Guest").slice(0, 32),
+            color: String(msg.color || "#5eead4"),
+            file,
+            line: 0,
+            col: 0,
+            mode: "simple",
+          });
+          const fullState = Buffer.from(Y.encodeStateAsUpdate(this.ydoc)).toString("base64");
+          this.sendToUi(ws, { type: "yjs_init", state: fullState });
+          this.broadcastCursorsForFile(file);
+          this.broadcastPeersToUi();
+          return;
+        }
+
+        if (msg.type === "yjs_unsubscribe") {
+          sub.yjsSubscribed = false;
+          const prev = this.simplePeers.get(clientId);
+          if (prev) {
+            this.simplePeers.delete(clientId);
+            this.broadcastCursorsForFile(prev.file);
+            this.broadcastPeersToUi();
+          }
+          return;
+        }
+
+        if (msg.type === "yjs_update" && typeof msg.update === "string") {
+          const bytes = new Uint8Array(Buffer.from(msg.update, "base64"));
+          if (bytes.byteLength > 0) {
+            Y.applyUpdate(this.ydoc, bytes, clientId);
+          }
+          return;
+        }
+
+        if (msg.type === "simple_cursor" && typeof msg.path === "string") {
+          const relPath = sanitizeRelPath(msg.path);
+          const existing = this.simplePeers.get(clientId);
+          if (existing) {
+            const prevFile = existing.file;
+            existing.file = relPath;
+            existing.line = Math.max(0, Number(msg.line) || 0);
+            existing.col = Math.max(0, Number(msg.col) || 0);
+            if (typeof msg.name === "string" && msg.name.trim()) {
+              existing.name = msg.name.trim().slice(0, 32);
+            }
+            if (prevFile && prevFile !== relPath) {
+              this.broadcastCursorsForFile(prevFile);
+              this.broadcastPeersToUi();
+            }
+            this.broadcastCursorsForFile(relPath);
+          }
+          return;
+        }
+
+        if (msg.type === "simple_save") {
+          void this.flushToDiskAndPocketBase().then(() => {
+            if (this.compileTimer) {
+              clearTimeout(this.compileTimer);
+              this.compileTimer = null;
+            }
+            void this.compilePreviewNow();
+            this.sendToUi(ws, { type: "save_ack" });
+          });
+          return;
+        }
+
         const nvim = this.nvimClients.get(clientId);
         if (!nvim) return;
         if (msg.type === "clipboard_sync" && typeof msg.text === "string") {
@@ -457,6 +565,12 @@ export class DocumentRoom {
 
     ws.on("close", () => {
       this.uiSubs.delete(sub);
+      if (clientId && this.simplePeers.has(clientId)) {
+        const prev = this.simplePeers.get(clientId)!;
+        this.simplePeers.delete(clientId);
+        this.broadcastCursorsForFile(prev.file);
+        this.broadcastPeersToUi();
+      }
       this.checkIdle();
     });
   }
@@ -499,15 +613,24 @@ export class DocumentRoom {
   }
 
   listPeers(): PeerInfo[] {
-    return Array.from(this.nvimClients.values()).map((c) => ({
-      clientId: c.clientId,
-      name: c.name,
-      color: c.color,
-      file: c.file,
-      line: c.line,
-      col: c.col,
-      mode: c.mode,
-    }));
+    const byId = new Map<string, PeerInfo>();
+    for (const c of this.nvimClients.values()) {
+      byId.set(c.clientId, {
+        clientId: c.clientId,
+        name: c.name,
+        color: c.color,
+        file: c.file,
+        line: c.line,
+        col: c.col,
+        mode: c.mode,
+      });
+    }
+    for (const p of this.simplePeers.values()) {
+      if (!byId.has(p.clientId)) {
+        byId.set(p.clientId, p);
+      }
+    }
+    return Array.from(byId.values());
   }
 
   getPreviewState(): PreviewState {
@@ -529,7 +652,7 @@ export class DocumentRoom {
         if (initialContent) {
           ytext!.insert(0, initialContent);
         }
-      }, "init");
+      }, "server-fs");
       this.attachYTextObserver(relPath, ytext);
     }
 
@@ -597,7 +720,7 @@ export class DocumentRoom {
         this.yfiles.delete(oldPath);
         this.yfiles.set(newPath, newYText);
         if (content) newYText.insert(0, content);
-      }, "init");
+      }, "server-fs");
       this.observedFiles.delete(oldPath);
       this.lastText.delete(oldPath);
       this.attachYTextObserver(newPath, newYText);
@@ -640,7 +763,7 @@ export class DocumentRoom {
     if (meta.kind === "text") {
       this.ydoc.transact(() => {
         this.yfiles.delete(relPath);
-      }, "init");
+      }, "server-fs");
       this.observedFiles.delete(relPath);
       this.lastText.delete(relPath);
       this.dirtyTextFiles.delete(relPath);
@@ -673,10 +796,12 @@ export class DocumentRoom {
 
   private scheduleCompile(): void {
     if (this.compileTimer) clearTimeout(this.compileTimer);
+    // Give multi-page documents a slightly longer pause so fast typing isn't competing with Typst
+    const delayMs = this.preview.pageCount >= 6 ? 800 : 400;
     this.compileTimer = setTimeout(() => {
       this.compileTimer = null;
       void this.compilePreviewNow();
-    }, 420);
+    }, delayMs);
   }
 
   private async syncDirtyTextToDisk(): Promise<void> {
@@ -711,6 +836,8 @@ export class DocumentRoom {
 
       const result = await this.runTypst([
         "compile",
+        "--jobs",
+        "1",
         "--root",
         this.workspaceDir,
         "--format",
@@ -801,6 +928,14 @@ export class DocumentRoom {
         cwd: this.workspaceDir,
         stdio: ["ignore", captureBinaryStdout ? "pipe" : "ignore", "pipe"],
       });
+      // Lower Typst priority so Neovim & PTY I/O always preempt background preview compiles
+      if (typeof proc.pid === "number") {
+        try {
+          os.setPriority(proc.pid, 10);
+        } catch {
+          // ignore if OS restricts priority adjustment
+        }
+      }
       const outChunks: Buffer[] = [];
       const errChunks: Buffer[] = [];
       if (captureBinaryStdout && proc.stdout) {

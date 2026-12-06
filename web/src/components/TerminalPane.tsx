@@ -13,6 +13,7 @@ interface TerminalPaneProps {
   userColor: string;
   themeId: string;
   fontSize: number;
+  rttMs: number | null;
   onThemeChange: (id: string) => void;
   onFontSizeChange: (size: number) => void;
   onSyncClipboardToNvim: (text: string) => void;
@@ -36,6 +37,7 @@ export const TerminalPane = memo(function TerminalPane({
   userColor,
   themeId,
   fontSize,
+  rttMs,
   onThemeChange,
   onFontSizeChange,
   onSyncClipboardToNvim,
@@ -458,9 +460,18 @@ export const TerminalPane = memo(function TerminalPane({
             </button>
           </div>
 
-          <span style={{ opacity: 0.85 }}>
+          <span
+            style={{
+              opacity: 0.9,
+              fontFamily: "var(--font-mono)",
+              color: rttMs !== null && rttMs > 150 ? "var(--warn)" : undefined,
+            }}
+            title="WebSocket round-trip latency"
+          >
             {connState === "connected"
-              ? "PTY"
+              ? rttMs !== null
+                ? `${rttMs}ms`
+                : "PTY"
               : connState === "connecting"
                 ? "Connecting…"
                 : "Reconnecting…"}
