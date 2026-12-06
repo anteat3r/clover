@@ -7,6 +7,7 @@ interface FileSidebarProps {
   entrypoint: string;
   files: FileEntry[];
   activeFile: string;
+  width?: number;
   onSelectFile: (path: string) => void;
 }
 
@@ -18,6 +19,7 @@ export function FileSidebar({
   entrypoint,
   files,
   activeFile,
+  width = 235,
   onSelectFile,
 }: FileSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -106,6 +108,7 @@ export function FileSidebar({
   return (
     <aside
       className={`sidebar ${dragOver ? "drag-over" : ""}`}
+      style={{ width: `${width}px` }}
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);

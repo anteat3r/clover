@@ -51,8 +51,12 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   });
   const [activeFile, setActiveFile] = useState("main.typ");
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    const saved = parseInt(localStorage.getItem("clover_sidebar_width") || "235", 10);
+    return Number.isFinite(saved) ? Math.max(150, Math.min(480, saved)) : 235;
+  });
   const [splitPct, setSplitPct] = useState(52);
-  const [dragging, setDragging] = useState(false);
+  const [dragging, setDragging] = useState<null | "sidebar" | "editor">(null);
   const [copied, setCopied] = useState<"edit" | "view" | null>(null);
   const [notFound, setNotFound] = useState<string | null>(null);
 
@@ -174,27 +178,43 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     return () => window.removeEventListener("focus", syncFromOs);
   }, [syncClipboardToNvim]);
 
-  // Resizable split drag
+  // Resizable split drag (sidebar <-> Neovim and Neovim <-> preview)
   useEffect(() => {
     if (!dragging) return;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
     const onMove = (e: MouseEvent) => {
       const el = bodyRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      const sidebarW = sidebarOpen ? 235 : 0;
-      const avail = rect.width - sidebarW;
+
+      if (dragging === "sidebar") {
+        const maxSidebar = Math.max(180, Math.min(480, rect.width - 520));
+        const nextW = Math.round(Math.max(150, Math.min(maxSidebar, e.clientX - rect.left)));
+        setSidebarWidth(nextW);
+        localStorage.setItem("clover_sidebar_width", String(nextW));
+        return;
+      }
+
+      const sidebarTotal = sidebarOpen ? sidebarWidth + 5 : 0;
+      const avail = rect.width - sidebarTotal - 5;
       if (avail <= 0) return;
-      const pct = ((e.clientX - rect.left - sidebarW) / avail) * 100;
-      setSplitPct(Math.max(25, Math.min(75, pct)));
+      const pct = ((e.clientX - rect.left - sidebarTotal) / avail) * 100;
+      setSplitPct(Math.max(22, Math.min(78, pct)));
     };
-    const onUp = () => setDragging(false);
+    const onUp = () => setDragging(null);
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     return () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [dragging, sidebarOpen]);
+  }, [dragging, sidebarOpen, sidebarWidth]);
 
   const copyShareLink = async (kind: "edit" | "view") => {
     if (!doc) return;
@@ -313,19 +333,27 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
 
       <div className="studio-body" ref={bodyRef}>
         {sidebarOpen && (
-          <FileSidebar
-            editToken={editToken}
-            clientId={clientId}
-            entrypoint={doc?.entrypoint || "main.typ"}
-            files={files}
-            activeFile={activeFile}
-            onSelectFile={setActiveFile}
-          />
+          <>
+            <FileSidebar
+              editToken={editToken}
+              clientId={clientId}
+              entrypoint={doc?.entrypoint || "main.typ"}
+              files={files}
+              activeFile={activeFile}
+              width={sidebarWidth}
+              onSelectFile={setActiveFile}
+            />
+            <div
+              className={`split-handle ${dragging === "sidebar" ? "dragging" : ""}`}
+              onMouseDown={() => setDragging("sidebar")}
+              title="Drag to resize file tree"
+            />
+          </>
         )}
 
         <div
           className="editor-pane"
-          style={{ width: `${splitPct}%`, background: activeTheme.bg }}
+          style={{ flex: `${splitPct} 1 0`, background: activeTheme.bg }}
         >
           <TerminalPane
             editToken={editToken}
@@ -341,11 +369,14 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
         </div>
 
         <div
-          className={`split-handle ${dragging ? "dragging" : ""}`}
-          onMouseDown={() => setDragging(true)}
+          className={`split-handle ${dragging === "editor" ? "dragging" : ""}`}
+          onMouseDown={() => setDragging("editor")}
+          title="Drag to resize editor and preview"
         />
 
-        <PreviewPane token={editToken} preview={preview} />
+        <div style={{ flex: `${100 - splitPct} 1 0`, display: "flex", minWidth: 260, minHeight: 0 }}>
+          <PreviewPane token={editToken} preview={preview} />
+        </div>
       </div>
     </div>
   );
