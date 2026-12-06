@@ -119,6 +119,30 @@ export const TerminalPane = memo(function TerminalPane({
     };
 
     let lastEscapeAt = 0;
+    let isComposing = false;
+    let deadKeyPending = false;
+    let awaitingDeadResult = false;
+    let deadResetTimer: number | null = null;
+
+    const resetDeadState = () => {
+      deadKeyPending = false;
+      awaitingDeadResult = false;
+      if (deadResetTimer !== null) {
+        window.clearTimeout(deadResetTimer);
+        deadResetTimer = null;
+      }
+    };
+
+    const MODIFIER_KEYS = new Set([
+      "Shift",
+      "Control",
+      "Alt",
+      "Meta",
+      "AltGraph",
+      "CapsLock",
+      "NumLock",
+      "ScrollLock",
+    ]);
 
     // Capture Escape at the window capture phase (earliest possible point) so
     // browsers / extensions cannot blur xterm's textarea instead of sending ESC to Neovim.
@@ -139,6 +163,7 @@ export const TerminalPane = memo(function TerminalPane({
         return;
       }
 
+      resetDeadState();
       // If focus is in the terminal (or was just blurred to body by a browser/extension Escape handler),
       // capture it, send ESC to Neovim, and keep focus locked inside Neovim.
       lastEscapeAt = performance.now();
@@ -169,9 +194,35 @@ export const TerminalPane = memo(function TerminalPane({
       }
     };
 
+    // Track browser IME / dead-key composition cleanly so Firefox/Linux dead keys
+    // (e.g. Czech ˇ + t -> ť) don't double-send both the base key and composed char ("tť").
+    const onCompositionStart = () => {
+      isComposing = true;
+      awaitingDeadResult = false;
+    };
+    const onCompositionEnd = () => {
+      isComposing = false;
+      resetDeadState();
+    };
+    const onTextareaInput = (ev: Event) => {
+      if (!awaitingDeadResult || isComposing) return;
+      const inputEv = ev as InputEvent;
+      if (typeof inputEv.data === "string" && inputEv.data.length > 0) {
+        resetDeadState();
+        ev.stopImmediatePropagation();
+        sendInput(inputEv.data);
+        if (xtermTextarea) {
+          xtermTextarea.value = "";
+        }
+      }
+    };
+
     window.addEventListener("keydown", onWindowKeyDown, { capture: true });
     window.addEventListener("keyup", onWindowKeyUp, { capture: true });
     xtermTextarea?.addEventListener("blur", onTextareaBlur);
+    xtermTextarea?.addEventListener("compositionstart", onCompositionStart, true);
+    xtermTextarea?.addEventListener("compositionend", onCompositionEnd, true);
+    xtermTextarea?.addEventListener("input", onTextareaInput, true);
 
     term.attachCustomKeyEventHandler((ev) => {
       // Escape is already captured & forwarded at the window capture phase above
@@ -179,6 +230,51 @@ export const TerminalPane = memo(function TerminalPane({
         ev.preventDefault();
         ev.stopPropagation();
         return false;
+      }
+
+      // Let the browser natively finish active IME / dead-key compositions without xterm
+      // prematurely finalizing or emitting the raw base key (fixes Firefox Linux "tť" bug).
+      if (isComposing || ev.isComposing || ev.keyCode === 229) {
+        return false;
+      }
+
+      // Dead key pressed (e.g. Czech caron ˇ or acute ´): wait for the composed result
+      if (ev.key === "Dead") {
+        if (ev.type === "keydown") {
+          deadKeyPending = true;
+          awaitingDeadResult = false;
+          if (deadResetTimer !== null) window.clearTimeout(deadResetTimer);
+          deadResetTimer = window.setTimeout(resetDeadState, 4000);
+        }
+        return false;
+      }
+
+      // Key following a dead key (e.g. `t` after `ˇ`, or `Shift` then `T` for `Ť`)
+      if (deadKeyPending || awaitingDeadResult) {
+        if (MODIFIER_KEYS.has(ev.key)) {
+          return true;
+        }
+        if (
+          ev.ctrlKey ||
+          ev.altKey ||
+          ev.metaKey ||
+          ev.key === "Enter" ||
+          ev.key === "Backspace" ||
+          ev.key === "Tab"
+        ) {
+          resetDeadState();
+        } else {
+          if (ev.type === "keydown" && deadKeyPending) {
+            deadKeyPending = false;
+            awaitingDeadResult = true;
+            if (deadResetTimer !== null) window.clearTimeout(deadResetTimer);
+            deadResetTimer = window.setTimeout(resetDeadState, 250);
+          }
+          // Skip xterm keydown/keypress so only the composed character ("ť") is sent
+          if (ev.type === "keydown" || ev.type === "keypress") {
+            return false;
+          }
+        }
       }
 
       const mod = ev.ctrlKey || ev.metaKey;
@@ -285,10 +381,14 @@ export const TerminalPane = memo(function TerminalPane({
 
     return () => {
       closed = true;
+      resetDeadState();
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       window.removeEventListener("keydown", onWindowKeyDown, { capture: true });
       window.removeEventListener("keyup", onWindowKeyUp, { capture: true });
       xtermTextarea?.removeEventListener("blur", onTextareaBlur);
+      xtermTextarea?.removeEventListener("compositionstart", onCompositionStart, true);
+      xtermTextarea?.removeEventListener("compositionend", onCompositionEnd, true);
+      xtermTextarea?.removeEventListener("input", onTextareaInput, true);
       host.removeEventListener("paste", onPaste, true);
       resizeObs.disconnect();
       dataDisposable.dispose();
