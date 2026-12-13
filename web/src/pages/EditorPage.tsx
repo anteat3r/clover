@@ -6,6 +6,8 @@ import {
   getDisplayName,
   setDisplayName,
   wsOrigin,
+  type CommentAnchor,
+  type DocumentComment,
   type FileEntry,
   type PeerInfo,
   type PreviewState,
@@ -23,6 +25,7 @@ import { TerminalPane, writeBrowserClipboard } from "../components/TerminalPane"
 import { SimpleEditorPane } from "../components/SimpleEditorPane";
 import { PreviewPane } from "../components/PreviewPane";
 import { GeminiHelperDrawer } from "../components/GeminiHelperDrawer";
+import { CommentsDrawer } from "../components/CommentsDrawer";
 
 interface EditorPageProps {
   editToken: string;
@@ -82,6 +85,16 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPendingPrompt, setAiPendingPrompt] = useState<string | null>(null);
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [comments, setComments] = useState<DocumentComment[]>([]);
+  const [pendingCommentAnchor, setPendingCommentAnchor] = useState<CommentAnchor | null>(null);
+  const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
+  const [jumpRequest, setJumpRequest] = useState<{
+    path: string;
+    line: number;
+    col: number;
+    seq: number;
+  } | null>(null);
 
   const [userName, setUserName] = useState(() => getDisplayName());
   const [committedName, setCommittedName] = useState(() => getDisplayName());
@@ -228,8 +241,38 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     setAiPendingPrompt(
       `Explain this Typst 0.15 compiler error and show the minimal syntax fix:\n\n${diag}`
     );
+    setCommentsOpen(false);
     setAiOpen(true);
   }, []);
+
+  const handleStartComment = useCallback((anchor: CommentAnchor) => {
+    setPendingCommentAnchor(anchor);
+    setAiOpen(false);
+    setCommentsOpen(true);
+  }, []);
+
+  const handleSelectComment = useCallback(
+    (c: DocumentComment) => {
+      setActiveCommentId(c.id);
+      if (c.orphaned) return;
+      if (editorModeRef.current === "nvim") {
+        sendDocWs({ type: "jump_to", path: c.path, line: c.startRow, col: c.startCol });
+      } else {
+        setActiveFile(c.path);
+        setJumpRequest((prev) => ({
+          path: c.path,
+          line: c.startRow,
+          col: c.startCol,
+          seq: (prev?.seq || 0) + 1,
+        }));
+      }
+      if (isMobile) {
+        setMobileTab("source");
+        setCommentsOpen(false);
+      }
+    },
+    [sendDocWs, isMobile]
+  );
 
   const handleSimpleCursor = useCallback(
     (filePath: string, line: number, col: number) => {
@@ -311,6 +354,7 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
         setFiles(res.files);
         setPeers(res.peers);
         setPreview(res.preview);
+        setComments(res.comments || []);
         setActiveFile(res.document.entrypoint);
       })
       .catch((err) => {
@@ -347,10 +391,17 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             setFiles(msg.files || []);
             setPeers(msg.peers || []);
             if (msg.preview) setPreview(msg.preview);
+            if (Array.isArray(msg.comments)) setComments(msg.comments);
           } else if (msg.type === "files_changed") {
             setFiles(msg.files || []);
           } else if (msg.type === "peers_changed") {
             setPeers(msg.peers || []);
+          } else if (msg.type === "comments_changed" && Array.isArray(msg.comments)) {
+            setComments(msg.comments);
+          } else if (msg.type === "comment_start" && msg.anchor) {
+            setPendingCommentAnchor(msg.anchor);
+            setAiOpen(false);
+            setCommentsOpen(true);
           } else if (msg.type === "preview_updated" && msg.preview) {
             setPreview(msg.preview);
           } else if (msg.type === "clipboard_copy" && typeof msg.text === "string") {
@@ -493,6 +544,16 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
     );
   }
 
+  const openCommentsCount = useMemo(
+    () => comments.filter((c) => !c.resolved).length,
+    [comments]
+  );
+
+  const commentsOnActiveFile = useMemo(
+    () => comments.filter((c) => c.path === activeFile),
+    [comments, activeFile]
+  );
+
   const editorElement =
     editorMode === "simple" ? (
       <SimpleEditorPane
@@ -501,12 +562,16 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
         activeFile={activeFile}
         clientId={clientId}
         peersOnFile={peersOnActiveFile}
+        commentsOnFile={commentsOnActiveFile}
+        activeCommentId={activeCommentId}
+        jumpRequest={jumpRequest}
         themeId={themeId}
         fontSize={fontSize}
         rttMs={rttMs}
         onThemeChange={handleThemeChange}
         onFontSizeChange={handleFontSizeChange}
         onCursorChange={handleSimpleCursor}
+        onStartComment={handleStartComment}
         onSave={handleSimpleSave}
       />
     ) : (
@@ -588,8 +653,30 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
 
           <button
             type="button"
+            className={`btn btn-sm ${commentsOpen ? "btn-primary" : ""}`}
+            onClick={() => {
+              setCommentsOpen((v) => {
+                if (!v) setAiOpen(false);
+                return !v;
+              });
+            }}
+            title="Document comments"
+          >
+            💬 <span className="hide-mobile">Comments</span>
+            {openCommentsCount > 0 && (
+              <span className="comment-count-badge">{openCommentsCount}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className={`btn btn-sm ${aiOpen ? "btn-primary" : ""}`}
-            onClick={() => setAiOpen((v) => !v)}
+            onClick={() => {
+              setAiOpen((v) => {
+                if (!v) setCommentsOpen(false);
+                return !v;
+              });
+            }}
             title="Gemini Typst syntax & layout helper (Bring Your Own API Key)"
           >
             ✦ <span className="hide-mobile">Typst AI</span>
@@ -800,6 +887,19 @@ export function EditorPage({ editToken, onNavigate }: EditorPageProps) {
             </div>
           </>
         )}
+
+        <CommentsDrawer
+          open={commentsOpen}
+          onClose={() => setCommentsOpen(false)}
+          token={editToken}
+          comments={comments}
+          userName={committedName}
+          userColor={userColor}
+          pendingAnchor={pendingCommentAnchor}
+          onClearPendingAnchor={() => setPendingCommentAnchor(null)}
+          activeCommentId={activeCommentId}
+          onSelectComment={handleSelectComment}
+        />
 
         <GeminiHelperDrawer
           open={aiOpen}

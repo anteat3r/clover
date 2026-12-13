@@ -1,7 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as Y from "yjs";
-import { applyNvimLineRangeToYText, yDeltaToNvimEdits, utf16OffsetToNvimPos } from "./textDiff.js";
+import {
+  applyNvimLineRangeToYText,
+  nvimPosToUtf16Offset,
+  yDeltaToNvimEdits,
+  utf16OffsetToNvimPos,
+} from "./textDiff.js";
 
 function applyNvimEditsToString(initial: string, edits: ReturnType<typeof yDeltaToNvimEdits>): string {
   let lines = initial.split("\n");
@@ -82,5 +87,31 @@ describe("textDiff CRDT <-> Neovim bridge", () => {
 
     assert.equal(mirrorB, "= Hello α Typst world!\nBody ∑ edited");
     assert.equal(mirrorB, textB.toString());
+  });
+
+  it("round-trips Neovim UTF-8 positions and preserves Yjs comment anchors across edits", () => {
+    const doc = new Y.Doc();
+    const yt = doc.getText("main");
+    yt.insert(0, "= Příliš žluťoučký\nDruhý řádek s kódem");
+
+    const text = yt.toString();
+    const targetStart = text.indexOf("řádek");
+    const targetEnd = targetStart + "řádek".length;
+    const sPos = utf16OffsetToNvimPos(text, targetStart);
+    const ePos = utf16OffsetToNvimPos(text, targetEnd);
+
+    assert.equal(nvimPosToUtf16Offset(text, sPos.row, sPos.col), targetStart);
+    assert.equal(nvimPosToUtf16Offset(text, ePos.row, ePos.col), targetEnd);
+
+    // Anchor with Yjs RelativePosition, then insert 2 lines above
+    const sRel = Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(yt, targetStart));
+    const eRel = Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(yt, targetEnd));
+    applyNvimLineRangeToYText(yt, 0, 0, ["// header 1", "// header 2"], "user");
+
+    const sAbs = Y.createAbsolutePositionFromRelativePosition(Y.decodeRelativePosition(sRel), doc)!;
+    const eAbs = Y.createAbsolutePositionFromRelativePosition(Y.decodeRelativePosition(eRel), doc)!;
+    const updated = yt.toString();
+    assert.equal(updated.slice(sAbs.index, eAbs.index), "řádek");
+    assert.equal(utf16OffsetToNvimPos(updated, sAbs.index).row, 3);
   });
 });

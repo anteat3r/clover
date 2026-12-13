@@ -49,6 +49,41 @@ export interface PreviewState {
   compiling: boolean;
 }
 
+export interface CommentReply {
+  id: string;
+  author: string;
+  color: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface DocumentComment {
+  id: string;
+  path: string;
+  quote: string;
+  author: string;
+  color: string;
+  body: string;
+  resolved: boolean;
+  replies: CommentReply[];
+  created: string;
+  updated: string;
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+  orphaned: boolean;
+}
+
+export interface CommentAnchor {
+  path: string;
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+  quote: string;
+}
+
 const AUTH_TOKEN_KEY = "clover_auth_token";
 const DISPLAY_NAME_KEY = "clover_display_name";
 
@@ -126,6 +161,7 @@ export const api = {
       files: FileEntry[];
       peers: PeerInfo[];
       preview: PreviewState;
+      comments: DocumentComment[];
     }>(`/api/doc/${encodeURIComponent(token)}`),
   createTextFile: (token: string, path: string, content = "") =>
     apiFetch<{ file: FileEntry }>(`/api/doc/${encodeURIComponent(token)}/files/text`, {
@@ -156,6 +192,48 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ clientId, path: filePath }),
     }),
+  createComment: (
+    token: string,
+    payload: {
+      path: string;
+      startRow: number;
+      startCol: number;
+      endRow: number;
+      endCol: number;
+      author: string;
+      color: string;
+      body: string;
+    }
+  ) =>
+    apiFetch<{ comment: DocumentComment }>(`/api/doc/${encodeURIComponent(token)}/comments`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  addCommentReply: (
+    token: string,
+    commentId: string,
+    payload: { author: string; color: string; body: string }
+  ) =>
+    apiFetch<{ comment: DocumentComment }>(
+      `/api/doc/${encodeURIComponent(token)}/comments/${encodeURIComponent(commentId)}/replies`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+  setCommentResolved: (token: string, commentId: string, resolved: boolean) =>
+    apiFetch<{ comment: DocumentComment }>(
+      `/api/doc/${encodeURIComponent(token)}/comments/${encodeURIComponent(commentId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ resolved }),
+      }
+    ),
+  deleteComment: (token: string, commentId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/doc/${encodeURIComponent(token)}/comments/${encodeURIComponent(commentId)}`,
+      { method: "DELETE" }
+    ),
 };
 
 export function wsOrigin(): string {

@@ -417,7 +417,7 @@ export const TerminalPane = memo(function TerminalPane({
       >
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           <code>Esc</code> normal · <code>&lt;Space&gt;w</code> window · <code>K</code> hover ·{" "}
-          <code>&lt;Space&gt;f</code> format
+          <code>&lt;Space&gt;f</code> format · <code>&lt;Space&gt;c</code> comment
         </span>
 
         <div className="terminal-controls">

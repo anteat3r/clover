@@ -26,6 +26,29 @@ export function utf16OffsetToNvimPos(text: string, offset: number): { row: numbe
 }
 
 /**
+ * Converts a 0-indexed Neovim (row, utf8ByteCol) into a UTF-16 character index in `text`.
+ */
+export function nvimPosToUtf16Offset(text: string, row: number, byteCol: number): number {
+  const starts = lineStartOffsets(text);
+  const clampedRow = Math.max(0, Math.min(row, starts.length - 1));
+  const lineStart = starts[clampedRow];
+  const lineEnd = clampedRow + 1 < starts.length ? starts[clampedRow + 1] - 1 : text.length;
+  if (byteCol <= 0) return lineStart;
+
+  let bytes = 0;
+  let i = lineStart;
+  while (i < lineEnd) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const bLen = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + bLen > byteCol) break;
+    bytes += bLen;
+    i += step;
+  }
+  return i;
+}
+
+/**
  * Computes the UTF-16 start offset of 0-indexed line `lineIdx` (or text.length if lineIdx == lineCount).
  */
 function lineStartOffsets(text: string): number[] {

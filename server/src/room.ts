@@ -8,14 +8,42 @@ import { spawn } from "node:child_process";
 import * as Y from "yjs";
 import type WebSocket from "ws";
 import { config } from "./config.js";
-import { PocketBaseStore, type CloverDocumentRecord } from "./pb.js";
+import {
+  PocketBaseStore,
+  type CloverCommentRecord,
+  type CloverCommentReply,
+  type CloverDocumentRecord,
+} from "./pb.js";
 import { sanitizeRelPath, resolveInsideWorkspace, isTextFilePath } from "./paths.js";
-import { applyNvimLineRangeToYText, yDeltaToNvimEdits } from "./textDiff.js";
+import {
+  applyNvimLineRangeToYText,
+  nvimPosToUtf16Offset,
+  utf16OffsetToNvimPos,
+  yDeltaToNvimEdits,
+} from "./textDiff.js";
 
 export interface FileEntry {
   path: string;
   kind: "text" | "binary";
   size: number;
+}
+
+export interface DocumentComment {
+  id: string;
+  path: string;
+  quote: string;
+  author: string;
+  color: string;
+  body: string;
+  resolved: boolean;
+  replies: CloverCommentReply[];
+  created: string;
+  updated: string;
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+  orphaned: boolean;
 }
 
 export interface PeerInfo {
@@ -75,6 +103,8 @@ export class DocumentRoom {
   private observedFiles = new Set<string>();
   private dirtyTextFiles = new Set<string>();
   private filesMeta = new Map<string, FileEntry>();
+  private commentRecords = new Map<string, CloverCommentRecord>();
+  private commentsSyncTimer: NodeJS.Timeout | null = null;
 
   private unixServer: net.Server | null = null;
   private nvimClients = new Map<string, NvimClient>();
@@ -186,6 +216,16 @@ export class DocumentRoom {
       await this.createTextFile(entry, "");
     }
 
+    // Load persisted comments from PocketBase
+    try {
+      const comments = await this.store.listDocumentComments(this.docId);
+      for (const c of comments) {
+        this.commentRecords.set(c.id, c);
+      }
+    } catch (err) {
+      console.warn(`[room ${this.docId}] failed to load document comments:`, err);
+    }
+
     await this.startUnixServer();
     // Kick off initial preview compile
     await this.compilePreviewNow();
@@ -228,6 +268,7 @@ export class DocumentRoom {
       this.dirtyTextFiles.add(relPath);
       this.scheduleCompile();
       this.schedulePersist();
+      this.scheduleCommentsSync();
     });
   }
 
@@ -347,6 +388,7 @@ export class DocumentRoom {
         path: relPath,
         content: ytext.toString(),
       });
+      this.sendCommentsToNvimClient(client, relPath);
       this.broadcastCursorsForFile(relPath);
       this.broadcastPeersToUi();
       return;
@@ -395,6 +437,33 @@ export class DocumentRoom {
       for (const sub of this.uiSubs) {
         if (sub.clientId === clientId) {
           this.sendToUi(sub.ws, { type: "clipboard_copy", text: msg.text });
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "comment_start" && typeof msg.path === "string") {
+      let relPath: string;
+      try {
+        relPath = sanitizeRelPath(msg.path);
+      } catch {
+        return;
+      }
+      const ytext = this.yfiles.get(relPath);
+      const text = ytext ? ytext.toString() : "";
+      const startRow = Math.max(0, Number(msg.startRow) || 0);
+      const startCol = Math.max(0, Number(msg.startCol) || 0);
+      const endRow = Math.max(startRow, Number(msg.endRow) || startRow);
+      const endCol = Math.max(0, Number(msg.endCol) || 0);
+      const startOff = nvimPosToUtf16Offset(text, startRow, startCol);
+      const endOff = Math.max(startOff, nvimPosToUtf16Offset(text, endRow, endCol));
+      const quote = text.slice(startOff, endOff).trim().slice(0, 280);
+      for (const sub of this.uiSubs) {
+        if (sub.clientId === clientId) {
+          this.sendToUi(sub.ws, {
+            type: "comment_start",
+            anchor: { path: relPath, startRow, startCol, endRow, endCol, quote },
+          });
         }
       }
       return;
@@ -469,6 +538,7 @@ export class DocumentRoom {
       files: this.listFiles(),
       peers: this.listPeers(),
       preview: this.preview,
+      comments: this.listComments(),
     });
 
     ws.on("message", (raw) => {
@@ -557,6 +627,18 @@ export class DocumentRoom {
           sendJsonLine(nvim.socket, { type: "clipboard_sync", text: msg.text });
         } else if (msg.type === "set_theme" && typeof msg.theme === "string") {
           sendJsonLine(nvim.socket, { type: "set_theme", theme: msg.theme });
+        } else if (msg.type === "jump_to" && typeof msg.path === "string") {
+          try {
+            const relPath = sanitizeRelPath(msg.path);
+            sendJsonLine(nvim.socket, {
+              type: "jump_to",
+              path: relPath,
+              line: Math.max(0, Number(msg.line) || 0),
+              col: Math.max(0, Number(msg.col) || 0),
+            });
+          } catch {
+            // ignore invalid path
+          }
         }
       } catch {
         // ignore malformed client messages
@@ -740,6 +822,23 @@ export class DocumentRoom {
       }
     }
 
+    // Update any comments anchored to the renamed file
+    let commentsUpdated = false;
+    for (const rec of this.commentRecords.values()) {
+      if (rec.path === oldPath) {
+        try {
+          const updated = await this.store.updateComment(rec.id, { path: newPath });
+          this.commentRecords.set(updated.id, updated);
+          commentsUpdated = true;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (commentsUpdated) {
+      this.broadcastComments();
+    }
+
     this.broadcastToUi({ type: "files_changed", files: this.listFiles() });
     this.scheduleCompile();
     this.schedulePersist();
@@ -790,6 +889,207 @@ export class DocumentRoom {
     if (!client) return false;
     sendJsonLine(client.socket, { type: "open_file", path: relPath });
     return true;
+  }
+
+  // --- Document Comments (Yjs-anchored, persisted in PocketBase) ---
+
+  private resolveCommentRecord(rec: CloverCommentRecord): DocumentComment {
+    const replies: CloverCommentReply[] = Array.isArray(rec.replies) ? rec.replies : [];
+    const ytext = this.yfiles.get(rec.path);
+    let startRow = 0;
+    let startCol = 0;
+    let endRow = 0;
+    let endCol = 0;
+    let orphaned = false;
+
+    if (!ytext || !rec.start_rel || !rec.end_rel) {
+      orphaned = true;
+    } else {
+      try {
+        const startRel = Y.decodeRelativePosition(new Uint8Array(Buffer.from(rec.start_rel, "base64")));
+        const endRel = Y.decodeRelativePosition(new Uint8Array(Buffer.from(rec.end_rel, "base64")));
+        const startAbs = Y.createAbsolutePositionFromRelativePosition(startRel, this.ydoc);
+        const endAbs = Y.createAbsolutePositionFromRelativePosition(endRel, this.ydoc);
+        if (!startAbs || !endAbs) {
+          orphaned = true;
+        } else {
+          const text = ytext.toString();
+          const sOff = Math.max(0, Math.min(startAbs.index, text.length));
+          const eOff = Math.max(sOff, Math.min(endAbs.index, text.length));
+          const sPos = utf16OffsetToNvimPos(text, sOff);
+          const ePos = utf16OffsetToNvimPos(text, eOff);
+          startRow = sPos.row;
+          startCol = sPos.col;
+          endRow = ePos.row;
+          endCol = ePos.col;
+          if (eOff === sOff && (rec.quote || "").trim().length > 0) {
+            orphaned = true;
+          }
+        }
+      } catch {
+        orphaned = true;
+      }
+    }
+
+    return {
+      id: rec.id,
+      path: rec.path,
+      quote: rec.quote || "",
+      author: rec.author,
+      color: rec.color || "#5eead4",
+      body: rec.body,
+      resolved: Boolean(rec.resolved),
+      replies,
+      created: rec.created,
+      updated: rec.updated,
+      startRow,
+      startCol,
+      endRow,
+      endCol,
+      orphaned,
+    };
+  }
+
+  listComments(): DocumentComment[] {
+    return Array.from(this.commentRecords.values())
+      .map((rec) => this.resolveCommentRecord(rec))
+      .sort((a, b) => a.created.localeCompare(b.created));
+  }
+
+  private sendCommentsToNvimClient(client: NvimClient, relPath: string): void {
+    const resolved = this.listComments().filter((c) => c.path === relPath);
+    sendJsonLine(client.socket, {
+      type: "comments",
+      path: relPath,
+      comments: resolved.map((c) => ({
+        id: c.id,
+        author: c.author,
+        color: c.color,
+        resolved: c.resolved,
+        orphaned: c.orphaned,
+        startRow: c.startRow,
+        startCol: c.startCol,
+        endRow: c.endRow,
+        endCol: c.endCol,
+      })),
+    });
+  }
+
+  private broadcastComments(): void {
+    const all = this.listComments();
+    this.broadcastToUi({ type: "comments_changed", comments: all });
+    for (const client of this.nvimClients.values()) {
+      for (const relPath of client.openFiles) {
+        this.sendCommentsToNvimClient(client, relPath);
+      }
+    }
+  }
+
+  private scheduleCommentsSync(): void {
+    if (this.commentRecords.size === 0) return;
+    if (this.commentsSyncTimer) clearTimeout(this.commentsSyncTimer);
+    this.commentsSyncTimer = setTimeout(() => {
+      this.commentsSyncTimer = null;
+      this.broadcastComments();
+    }, 250);
+  }
+
+  async createComment(input: {
+    path: string;
+    startRow: number;
+    startCol: number;
+    endRow: number;
+    endCol: number;
+    author: string;
+    color: string;
+    body: string;
+  }): Promise<DocumentComment> {
+    const relPath = sanitizeRelPath(input.path);
+    const body = input.body.trim();
+    if (!body) throw new Error("Comment body cannot be empty");
+    const author = (input.author || "Guest").trim().slice(0, 64) || "Guest";
+    const color = (input.color || "#5eead4").trim().slice(0, 32);
+
+    const ytext = this.yfiles.get(relPath);
+    if (!ytext) throw new Error(`File not found: ${relPath}`);
+    const text = ytext.toString();
+
+    const startOff = nvimPosToUtf16Offset(text, Math.max(0, input.startRow), Math.max(0, input.startCol));
+    let endOff = nvimPosToUtf16Offset(text, Math.max(0, input.endRow), Math.max(0, input.endCol));
+    if (endOff < startOff) endOff = startOff;
+
+    // If selection is empty, anchor to the entire line so the highlight is visible
+    let anchorStart = startOff;
+    let anchorEnd = endOff;
+    if (anchorEnd === anchorStart && text.length > 0) {
+      const lineStart = text.lastIndexOf("\n", Math.max(0, anchorStart - 1)) + 1;
+      const nextNl = text.indexOf("\n", anchorStart);
+      anchorStart = lineStart;
+      anchorEnd = nextNl === -1 ? text.length : nextNl;
+    }
+
+    const startRel = Buffer.from(
+      Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(ytext, anchorStart))
+    ).toString("base64");
+    const endRel = Buffer.from(
+      Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(ytext, anchorEnd))
+    ).toString("base64");
+    const quote = text.slice(anchorStart, anchorEnd).trim().slice(0, 280);
+
+    const rec = await this.store.createComment({
+      document: this.docId,
+      path: relPath,
+      start_rel: startRel,
+      end_rel: endRel,
+      quote,
+      author,
+      color,
+      body,
+    });
+    this.commentRecords.set(rec.id, rec);
+    this.broadcastComments();
+    return this.resolveCommentRecord(rec);
+  }
+
+  async addCommentReply(
+    commentId: string,
+    input: { author: string; color: string; body: string }
+  ): Promise<DocumentComment> {
+    const existing = this.commentRecords.get(commentId);
+    if (!existing) throw new Error("Comment not found");
+    const body = input.body.trim();
+    if (!body) throw new Error("Reply cannot be empty");
+
+    const replies: CloverCommentReply[] = Array.isArray(existing.replies) ? [...existing.replies] : [];
+    replies.push({
+      id: crypto.randomBytes(6).toString("hex"),
+      author: (input.author || "Guest").trim().slice(0, 64) || "Guest",
+      color: (input.color || "#5eead4").trim().slice(0, 32),
+      body,
+      createdAt: new Date().toISOString(),
+    });
+
+    const updated = await this.store.updateComment(commentId, { replies });
+    this.commentRecords.set(updated.id, updated);
+    this.broadcastComments();
+    return this.resolveCommentRecord(updated);
+  }
+
+  async setCommentResolved(commentId: string, resolved: boolean): Promise<DocumentComment> {
+    const existing = this.commentRecords.get(commentId);
+    if (!existing) throw new Error("Comment not found");
+    const updated = await this.store.updateComment(commentId, { resolved: Boolean(resolved) });
+    this.commentRecords.set(updated.id, updated);
+    this.broadcastComments();
+    return this.resolveCommentRecord(updated);
+  }
+
+  async deleteComment(commentId: string): Promise<void> {
+    const existing = this.commentRecords.get(commentId);
+    if (!existing) return;
+    await this.store.deleteComment(commentId);
+    this.commentRecords.delete(commentId);
+    this.broadcastComments();
   }
 
   // --- Typst Compilation ---
@@ -1037,6 +1337,7 @@ export class DocumentRoom {
     this.cancelIdle();
     if (this.compileTimer) clearTimeout(this.compileTimer);
     if (this.persistTimer) clearTimeout(this.persistTimer);
+    if (this.commentsSyncTimer) clearTimeout(this.commentsSyncTimer);
     await this.flushToDiskAndPocketBase();
 
     for (const client of this.nvimClients.values()) {

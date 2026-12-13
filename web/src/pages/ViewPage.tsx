@@ -1,6 +1,13 @@
-import { useEffect, useState } from "react";
-import { api, wsOrigin, type PreviewState, type PublicDocInfo } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import {
+  api,
+  wsOrigin,
+  type DocumentComment,
+  type PreviewState,
+  type PublicDocInfo,
+} from "../api";
 import { PreviewPane } from "../components/PreviewPane";
+import { CommentsDrawer } from "../components/CommentsDrawer";
 
 interface ViewPageProps {
   viewToken: string;
@@ -16,6 +23,8 @@ export function ViewPage({ viewToken, onNavigate }: ViewPageProps) {
     compiling: true,
   });
   const [liveCount, setLiveCount] = useState(0);
+  const [comments, setComments] = useState<DocumentComment[]>([]);
+  const [commentsOpen, setCommentsOpen] = useState(false);
   const [notFound, setNotFound] = useState<string | null>(null);
 
   useEffect(() => {
@@ -29,6 +38,7 @@ export function ViewPage({ viewToken, onNavigate }: ViewPageProps) {
         setDoc(res.document);
         setPreview(res.preview);
         setLiveCount(res.peers.length);
+        setComments(res.comments || []);
       })
       .catch((err) => {
         setNotFound(err.message || "View link not found");
@@ -48,10 +58,13 @@ export function ViewPage({ viewToken, onNavigate }: ViewPageProps) {
             setDoc(msg.document);
             if (msg.preview) setPreview(msg.preview);
             if (Array.isArray(msg.peers)) setLiveCount(msg.peers.length);
+            if (Array.isArray(msg.comments)) setComments(msg.comments);
           } else if (msg.type === "preview_updated" && msg.preview) {
             setPreview(msg.preview);
           } else if (msg.type === "peers_changed" && Array.isArray(msg.peers)) {
             setLiveCount(msg.peers.length);
+          } else if (msg.type === "comments_changed" && Array.isArray(msg.comments)) {
+            setComments(msg.comments);
           }
         } catch {
           // ignore
@@ -72,6 +85,11 @@ export function ViewPage({ viewToken, onNavigate }: ViewPageProps) {
       if (ws) ws.close();
     };
   }, [viewToken]);
+
+  const openCommentsCount = useMemo(
+    () => comments.filter((c) => !c.resolved).length,
+    [comments]
+  );
 
   if (notFound) {
     return (
@@ -122,6 +140,17 @@ export function ViewPage({ viewToken, onNavigate }: ViewPageProps) {
         </div>
 
         <div className="topbar-right">
+          <button
+            type="button"
+            className={`btn btn-sm ${commentsOpen ? "btn-primary" : ""}`}
+            onClick={() => setCommentsOpen((v) => !v)}
+            title="View document comments (read-only)"
+          >
+            💬 <span className="hide-mobile">Comments</span>
+            {openCommentsCount > 0 && (
+              <span className="comment-count-badge">{openCommentsCount}</span>
+            )}
+          </button>
           <a
             className="btn btn-sm btn-primary"
             href={`/api/doc/${encodeURIComponent(viewToken)}/pdf`}
@@ -134,6 +163,13 @@ export function ViewPage({ viewToken, onNavigate }: ViewPageProps) {
 
       <div className="studio-body">
         <PreviewPane token={viewToken} preview={preview} />
+        <CommentsDrawer
+          open={commentsOpen}
+          onClose={() => setCommentsOpen(false)}
+          token={viewToken}
+          comments={comments}
+          readOnly
+        />
       </div>
     </div>
   );

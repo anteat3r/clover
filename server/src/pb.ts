@@ -32,6 +32,30 @@ export interface CloverFileRecord {
   updated: string;
 }
 
+export interface CloverCommentReply {
+  id: string;
+  author: string;
+  color: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface CloverCommentRecord {
+  id: string;
+  document: string;
+  path: string;
+  start_rel?: string;
+  end_rel?: string;
+  quote?: string;
+  author: string;
+  color?: string;
+  body: string;
+  resolved?: boolean;
+  replies?: CloverCommentReply[] | null;
+  created: string;
+  updated: string;
+}
+
 const STARTER_TYPST = (title: string) => `#set page(paper: "a4", margin: 2.2cm)
 #set text(font: "Liberation Serif", size: 11pt)
 #set heading(numbering: "1.")
@@ -332,5 +356,51 @@ export class PocketBaseStore {
     if (existing) {
       await this.adminPb.collection("document_files").delete(existing.id);
     }
+  }
+
+  // --- Document Comments ---
+
+  async listDocumentComments(docId: string): Promise<CloverCommentRecord[]> {
+    await this.ensureAdminAuth();
+    return this.adminPb.collection("document_comments").getFullList<CloverCommentRecord>({
+      filter: `document = "${escapePbFilter(docId)}"`,
+      sort: "created",
+    });
+  }
+
+  async createComment(data: {
+    document: string;
+    path: string;
+    start_rel: string;
+    end_rel: string;
+    quote: string;
+    author: string;
+    color: string;
+    body: string;
+  }): Promise<CloverCommentRecord> {
+    await this.ensureAdminAuth();
+    return this.adminPb.collection("document_comments").create<CloverCommentRecord>({
+      ...data,
+      resolved: false,
+      replies: [],
+    });
+  }
+
+  async updateComment(
+    commentId: string,
+    patch: Partial<{
+      path: string;
+      resolved: boolean;
+      replies: CloverCommentReply[];
+      body: string;
+    }>
+  ): Promise<CloverCommentRecord> {
+    await this.ensureAdminAuth();
+    return this.adminPb.collection("document_comments").update<CloverCommentRecord>(commentId, patch);
+  }
+
+  async deleteComment(commentId: string): Promise<void> {
+    await this.ensureAdminAuth();
+    await this.adminPb.collection("document_comments").delete(commentId);
   }
 }

@@ -22,7 +22,7 @@ import {
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { yCollab, yUndoManagerKeymap } from "y-codemirror.next";
-import type { PeerInfo } from "../api";
+import type { CommentAnchor, DocumentComment, PeerInfo } from "../api";
 import { EDITOR_THEMES, getThemeById, type EditorThemeOption } from "../themes";
 
 const utf8Encoder = new TextEncoder();
@@ -161,6 +161,52 @@ class RemoteCursorWidget extends WidgetType {
 
 const setRemoteCursorsEffect = StateEffect.define<{ peers: PeerInfo[]; selfId: string }>();
 
+const setCommentsEffect = StateEffect.define<{
+  comments: DocumentComment[];
+  activeCommentId: string | null;
+}>();
+
+const commentsHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    for (const eff of tr.effects) {
+      if (eff.is(setCommentsEffect)) {
+        const doc = tr.state.doc;
+        const marks: Array<{ from: number; to: number; deco: Decoration }> = [];
+        for (const c of eff.value.comments) {
+          if (c.resolved || c.orphaned) continue;
+          const sLineNum = Math.max(1, Math.min(c.startRow + 1, doc.lines));
+          const eLineNum = Math.max(sLineNum, Math.min(c.endRow + 1, doc.lines));
+          const sLine = doc.line(sLineNum);
+          const eLine = doc.line(eLineNum);
+          const sChar = utf8ByteColToCharCol(sLine.text, c.startCol);
+          const eChar = utf8ByteColToCharCol(eLine.text, c.endCol);
+          let from = Math.min(sLine.from + sChar, sLine.to);
+          let to = Math.min(eLine.from + eChar, eLine.to);
+          if (to <= from) {
+            from = sLine.from;
+            to = sLine.to;
+          }
+          if (to > from) {
+            const isActive = c.id === eff.value.activeCommentId;
+            marks.push({
+              from,
+              to,
+              deco: Decoration.mark({
+                class: isActive ? "cm-comment-highlight cm-comment-highlight-active" : "cm-comment-highlight",
+              }),
+            });
+          }
+        }
+        marks.sort((a, b) => a.from - b.from || a.to - b.to);
+        return Decoration.set(marks.map((m) => m.deco.range(m.from, m.to)), true);
+      }
+    }
+    return tr.docChanged ? decos.map(tr.changes) : decos;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
 const remoteCursorsField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(decos, tr) {
@@ -270,12 +316,16 @@ interface SimpleEditorPaneProps {
   activeFile: string;
   clientId: string;
   peersOnFile: PeerInfo[];
+  commentsOnFile: DocumentComment[];
+  activeCommentId: string | null;
+  jumpRequest: { path: string; line: number; col: number; seq: number } | null;
   themeId: string;
   fontSize: number;
   rttMs: number | null;
   onThemeChange: (id: string) => void;
   onFontSizeChange: (size: number) => void;
   onCursorChange: (path: string, line: number, col: number) => void;
+  onStartComment: (anchor: CommentAnchor) => void;
   onSave: () => void;
 }
 
@@ -285,12 +335,16 @@ export const SimpleEditorPane = memo(function SimpleEditorPane({
   activeFile,
   clientId,
   peersOnFile,
+  commentsOnFile,
+  activeCommentId,
+  jumpRequest,
   themeId,
   fontSize,
   rttMs,
   onThemeChange,
   onFontSizeChange,
   onCursorChange,
+  onStartComment,
   onSave,
 }: SimpleEditorPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -301,8 +355,39 @@ export const SimpleEditorPane = memo(function SimpleEditorPane({
   onCursorRef.current = onCursorChange;
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
+  const onStartCommentRef = useRef(onStartComment);
+  onStartCommentRef.current = onStartComment;
   const activeFileRef = useRef(activeFile);
   activeFileRef.current = activeFile;
+
+  const triggerCommentFromView = () => {
+    const view = viewRef.current;
+    if (!view) return;
+    const sel = view.state.selection.main;
+    const doc = view.state.doc;
+    let from = sel.from;
+    let to = sel.to;
+    if (to === from) {
+      const line = doc.lineAt(from);
+      from = line.from;
+      to = line.to;
+    }
+    const sLine = doc.lineAt(from);
+    const eLine = doc.lineAt(to);
+    const startRow = sLine.number - 1;
+    const endRow = eLine.number - 1;
+    const startCol = charColToUtf8ByteCol(sLine.text, from - sLine.from);
+    const endCol = charColToUtf8ByteCol(eLine.text, to - eLine.from);
+    const quote = doc.sliceString(from, to).trim().slice(0, 280);
+    onStartCommentRef.current({
+      path: activeFileRef.current,
+      startRow,
+      startCol,
+      endRow,
+      endCol,
+      quote,
+    });
+  };
 
   const theme = getThemeById(themeId);
 
@@ -348,6 +433,14 @@ export const SimpleEditorPane = memo(function SimpleEditorPane({
           return true;
         },
       },
+      {
+        key: "Mod-Alt-m",
+        preventDefault: true,
+        run: () => {
+          triggerCommentFromView();
+          return true;
+        },
+      },
     ]);
 
     const state = EditorState.create({
@@ -363,6 +456,7 @@ export const SimpleEditorPane = memo(function SimpleEditorPane({
         typstLanguage,
         yCollab(ytext, null, { undoManager }),
         remoteCursorsField,
+        commentsHighlightField,
         saveKeymap,
         keymap.of([...yUndoManagerKeymap, ...searchKeymap, indentWithTab, ...defaultKeymap]),
         themeCompRef.current.of(buildThemeExtensions(getThemeById(themeId), fontSize)),
@@ -404,6 +498,31 @@ export const SimpleEditorPane = memo(function SimpleEditorPane({
     });
   }, [peersOnFile, clientId, activeFile, yjsReady]);
 
+  // Highlight anchored comments on the active file
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: setCommentsEffect.of({ comments: commentsOnFile, activeCommentId }),
+    });
+  }, [commentsOnFile, activeCommentId, activeFile, yjsReady]);
+
+  // Jump cursor to a clicked comment's anchor
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !jumpRequest || jumpRequest.path !== activeFile) return;
+    const doc = view.state.doc;
+    const lineNum = Math.max(1, Math.min(jumpRequest.line + 1, doc.lines));
+    const line = doc.line(lineNum);
+    const charCol = utf8ByteColToCharCol(line.text, jumpRequest.col);
+    const pos = Math.min(line.from + charCol, line.to);
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: "center" }),
+    });
+    view.focus();
+  }, [jumpRequest, activeFile, yjsReady]);
+
   return (
     <>
       <div className="simple-editor-host" ref={hostRef} style={{ background: theme.bg }}>
@@ -423,6 +542,15 @@ export const SimpleEditorPane = memo(function SimpleEditorPane({
         </span>
 
         <div className="terminal-controls">
+          <button
+            type="button"
+            className="mini-btn"
+            style={{ width: "auto", padding: "0 7px", fontSize: 11 }}
+            onClick={triggerCommentFromView}
+            title="Add comment on selected text (Ctrl+Alt+M)"
+          >
+            + Comment
+          </button>
           <select
             className="theme-select"
             value={themeId}

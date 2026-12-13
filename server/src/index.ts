@@ -176,6 +176,7 @@ async function main() {
       files: room.listFiles(),
       peers: room.listPeers(),
       preview: room.getPreviewState(),
+      comments: room.listComments(),
     });
   });
 
@@ -331,6 +332,67 @@ async function main() {
       res.json({ ok });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || "Could not open file" });
+    }
+  });
+
+  // --- Edit-Link-Only Comment Mutations (View links can only read via GET /api/doc/:token & /ws/doc) ---
+  app.post("/api/doc/:token/comments", async (req, res) => {
+    const room = await requireEditRoom(req, res);
+    if (!room) return;
+    try {
+      const comment = await room.createComment({
+        path: String(req.body?.path || ""),
+        startRow: Number(req.body?.startRow) || 0,
+        startCol: Number(req.body?.startCol) || 0,
+        endRow: Number(req.body?.endRow) || 0,
+        endCol: Number(req.body?.endCol) || 0,
+        author: String(req.body?.author || "Guest"),
+        color: String(req.body?.color || "#5eead4"),
+        body: String(req.body?.body || ""),
+      });
+      res.status(201).json({ comment });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to create comment" });
+    }
+  });
+
+  app.post("/api/doc/:token/comments/:commentId/replies", async (req, res) => {
+    const room = await requireEditRoom(req, res);
+    if (!room) return;
+    try {
+      const comment = await room.addCommentReply(String(req.params.commentId || ""), {
+        author: String(req.body?.author || "Guest"),
+        color: String(req.body?.color || "#5eead4"),
+        body: String(req.body?.body || ""),
+      });
+      res.status(201).json({ comment });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to add reply" });
+    }
+  });
+
+  app.patch("/api/doc/:token/comments/:commentId", async (req, res) => {
+    const room = await requireEditRoom(req, res);
+    if (!room) return;
+    try {
+      const comment = await room.setCommentResolved(
+        String(req.params.commentId || ""),
+        Boolean(req.body?.resolved)
+      );
+      res.json({ comment });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to update comment" });
+    }
+  });
+
+  app.delete("/api/doc/:token/comments/:commentId", async (req, res) => {
+    const room = await requireEditRoom(req, res);
+    if (!room) return;
+    try {
+      await room.deleteComment(String(req.params.commentId || ""));
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to delete comment" });
     }
   });
 
