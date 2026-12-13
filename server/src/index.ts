@@ -416,6 +416,7 @@ async function main() {
             NVIM_NOTTYFAST: "1",
             CLOVER_SOCKET: room.socketPath,
             CLOVER_WORKSPACE: room.workspaceDir,
+            CLOVER_FONTS_DIR: config.fontsDir,
             CLOVER_CLIENT_ID: clientId,
             CLOVER_USER_NAME: userName,
             CLOVER_USER_COLOR: userColor,

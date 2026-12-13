@@ -840,6 +840,10 @@ export class DocumentRoom {
         "1",
         "--root",
         this.workspaceDir,
+        "--font-path",
+        this.workspaceDir,
+        "--font-path",
+        config.fontsDir,
         "--format",
         "svg",
         entryAbs,
@@ -910,7 +914,19 @@ export class DocumentRoom {
     await this.syncDirtyTextToDisk();
     const entryAbs = resolveInsideWorkspace(this.workspaceDir, this.docRecord.entrypoint || "main.typ");
     const result = await this.runTypst(
-      ["compile", "--root", this.workspaceDir, "--format", "pdf", entryAbs, "-"],
+      [
+        "compile",
+        "--root",
+        this.workspaceDir,
+        "--font-path",
+        this.workspaceDir,
+        "--font-path",
+        config.fontsDir,
+        "--format",
+        "pdf",
+        entryAbs,
+        "-",
+      ],
       true
     );
     if (result.code !== 0) {

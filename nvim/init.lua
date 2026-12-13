@@ -181,6 +181,12 @@ local function attach_tinymist(bufnr)
     return
   end
 
+  local font_paths = { real_ws }
+  local global_fonts = vim.env.CLOVER_FONTS_DIR
+  if global_fonts and global_fonts ~= "" then
+    table.insert(font_paths, global_fonts)
+  end
+
   vim.lsp.start({
     name = "tinymist",
     cmd = { "tinymist", "lsp" },
@@ -188,6 +194,7 @@ local function attach_tinymist(bufnr)
     settings = {
       formatterMode = "typstyle",
       exportPdf = "never",
+      fontPaths = font_paths,
     },
   }, {
     bufnr = bufnr,

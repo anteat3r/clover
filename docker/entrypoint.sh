@@ -4,7 +4,7 @@ set -euo pipefail
 export DATA_DIR="${DATA_DIR:-/data}"
 export PB_ADMIN_EMAIL="${PB_ADMIN_EMAIL:-admin@clover.local}"
 
-mkdir -p "$DATA_DIR/pb_data" "$DATA_DIR/workspaces" "$DATA_DIR/previews" "$DATA_DIR/runtime"
+mkdir -p "$DATA_DIR/pb_data" "$DATA_DIR/workspaces" "$DATA_DIR/previews" "$DATA_DIR/fonts" "$DATA_DIR/runtime"
 
 if [ -z "${PB_ADMIN_PASSWORD:-}" ]; then
   if [ -f "$DATA_DIR/.pb_admin_password" ]; then
